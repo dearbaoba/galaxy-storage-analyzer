@@ -11,4 +11,5 @@ interface IShellService {
     String runtimePerm(String action, String packageName, String permission) = 7;
     String clearAppCache(String packageName) = 8;
     String measureExternal() = 9;
+    String appopsQuery(String op) = 10;
 }

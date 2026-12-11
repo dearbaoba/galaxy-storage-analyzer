@@ -527,6 +527,70 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var opJob: kotlinx.coroutines.Job? = null
+
+    fun loadOpModes(op: String) {
+        if (op.isBlank()) return
+        if (_ui.value.shizuku != ShizukuKind.CONNECTED) {
+            _ui.value = _ui.value.copy(opQuery = OpQuery(op, failed = true, note = "需要已连接的 Shizuku。到「我的」连接后再看允许、忽略和系统默认。"))
+            return
+        }
+        opJob?.cancel()
+        _ui.value = _ui.value.copy(opQuery = OpQuery(op, loading = true))
+        opJob = viewModelScope.launch(Dispatchers.IO) {
+            val raw = Privilege(getApplication()).appopsQuery(op)
+            val parsed = AppOpsClient.parseQuery(op, raw)
+            withContext(Dispatchers.Main) {
+                if (_ui.value.opQuery?.op == op) _ui.value = _ui.value.copy(opQuery = parsed)
+            }
+        }
+    }
+
+    fun appopsBatch(op: String, packages: List<String>, mode: String) {
+        if (mode !in ShellUserService.MODES) return
+        if (_ui.value.permBusy) {
+            _ui.value = _ui.value.copy(message = "上一批还在改，请等它结束。")
+            return
+        }
+        val self = getApplication<Application>().packageName
+        val unique = packages.distinct().filter { it.isNotBlank() && it != self }
+        if (unique.isEmpty()) {
+            _ui.value = _ui.value.copy(message = "没有能改的应用。")
+            return
+        }
+        if (_ui.value.shizuku != ShizukuKind.CONNECTED) {
+            _ui.value = _ui.value.copy(message = "需要已连接的 Shizuku。没有连接时不会改权限。")
+            return
+        }
+        _ui.value = _ui.value.copy(permBusy = true, message = "正在通过 Shizuku 修改 ${unique.size} 个应用…")
+        viewModelScope.launch(Dispatchers.IO) {
+            val privilege = Privilege(getApplication())
+            var failed = 0
+            for (pkg in unique) {
+                val text = privilege.appopsSet(pkg, op, mode).orEmpty()
+                val success = !text.contains("ERR") &&
+                    !text.contains("Exception") &&
+                    !text.contains("Error") &&
+                    !text.contains("Security") &&
+                    !text.contains("Unknown")
+                if (!success) failed++
+            }
+            val parsed = AppOpsClient.parseQuery(op, privilege.appopsQuery(op))
+            val landed = parsed.packages.count { it.packageName in unique.toSet() && it.mode == mode }
+            val label = AppOpsClient.modeLabel(mode)
+            val message = when {
+                parsed.failed -> "已提交修改，但没能回读分类。不会把没确认的当成已改。"
+                landed == 0 -> "没有改成「$label」。系统拒绝的不会当成已改。"
+                failed == 0 && landed == unique.size -> "已把 $landed 个应用改成「$label」，回读一致。"
+                else -> "回读有 $landed 个应用是「$label」。其余没改成，不会当成已改。"
+            }
+            withContext(Dispatchers.Main) {
+                _ui.value = _ui.value.copy(opQuery = parsed, permBusy = false, message = message)
+                log(message)
+            }
+        }
+    }
+
     fun clearAppCache(pkg: String) {
         val self = getApplication<Application>().packageName
         if (pkg == self || _ui.value.shizuku != ShizukuKind.CONNECTED) {

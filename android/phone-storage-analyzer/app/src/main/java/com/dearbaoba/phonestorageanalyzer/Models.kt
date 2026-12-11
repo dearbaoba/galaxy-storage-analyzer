@@ -121,6 +121,16 @@ data class FolderStat(
     val note: String,
 )
 
+data class OpPackage(val packageName: String, val mode: String)
+
+data class OpQuery(
+    val op: String,
+    val loading: Boolean = false,
+    val failed: Boolean = false,
+    val packages: List<OpPackage> = emptyList(),
+    val note: String? = null,
+)
+
 data class Snapshot(
     val scanned: Boolean = false,
     val scannedAt: Long? = null,
@@ -159,6 +169,7 @@ data class Snapshot(
     val appOps: AppOpsUi? = null,
     val shellUid: Int? = null,
     val permBusy: Boolean = false,
+    val opQuery: OpQuery? = null,
     val actionLog: List<String> = emptyList(),
 )
 

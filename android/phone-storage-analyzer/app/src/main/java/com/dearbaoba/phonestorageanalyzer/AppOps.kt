@@ -240,16 +240,55 @@ class AppOpsClient(private val context: Context) {
             else -> "没有更细的公开说明。"
         }
 
+        fun catalog(): List<String> = MEANINGS.keys.sorted()
+
+        fun parseQuery(op: String, raw: String?): OpQuery {
+            if (raw == null) {
+                return OpQuery(op, failed = true, note = "没有读到。若刚更新过应用，请到「我的」重新打开 Shizuku 后再试。")
+            }
+            if (raw.contains("Unknown command") || raw.contains("not found") && raw.contains("query-op")) {
+                return OpQuery(op, failed = true, note = "这台系统列不出这项的分类。")
+            }
+            val found = linkedMapOf<String, String>()
+            var mode = ""
+            val pkg = Regex("""[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+""")
+            for (line in raw.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("MODE ")) {
+                    mode = trimmed.removePrefix("MODE ").substringBefore(' ').lowercase()
+                    continue
+                }
+                if (mode !in ShellUserService.MODES) continue
+                if (trimmed.isEmpty() || trimmed.startsWith("No operations") || trimmed.startsWith("Uid mode") || trimmed.startsWith("Error") || trimmed.startsWith("Bad") || trimmed.startsWith("Exception")) {
+                    continue
+                }
+                val name = pkg.find(trimmed)?.value ?: continue
+                if (name !in found) found[name] = mode
+            }
+            if (found.isEmpty() && (raw.contains("ERR ") || raw.contains("SecurityException"))) {
+                return OpQuery(op, failed = true, note = "系统拒绝列出这项。")
+            }
+            return OpQuery(op, packages = found.map { OpPackage(it.key, it.value) })
+        }
+
         fun opGroup(op: String): String {
             val u = op.uppercase()
             return when {
                 "CAMERA" in u -> "相机"
-                "AUDIO" in u || "MICROPHONE" in u -> "麦克风"
-                "LOCATION" in u -> "位置"
+                "AUDIO" in u || "MICROPHONE" in u || "HOTWORD" in u -> "麦克风"
+                "LOCATION" in u || u == "GPS" || "MOCK_LOCATION" in u -> "位置"
                 "CLIPBOARD" in u -> "剪贴板"
-                "NOTIFICATION" in u -> "通知"
-                "STORAGE" in u || "MEDIA" in u || "EXTERNAL" in u || "PHOTO" in u -> "存储 / 媒体"
-                "WIFI" in u || u == "INTERNET" || "CHANGE_NETWORK" in u || "CELL" in u -> "网络"
+                "NOTIFICATION" in u || "TOAST" in u || "FULL_SCREEN_INTENT" in u -> "通知"
+                "STORAGE" in u || "MEDIA" in u || "EXTERNAL" in u || "PHOTO" in u -> "媒体与文件"
+                "CONTACT" in u || "ACCOUNT" in u -> "通讯录"
+                "SMS" in u || "MMS" in u -> "短信"
+                "CALL" in u || "PHONE" in u -> "电话与通话记录"
+                "CALENDAR" in u -> "日历"
+                "SENSOR" in u || "ACTIVITY_RECOGNITION" in u || "HEALTH" in u -> "身体传感器"
+                "WIFI" in u || "NETWORK" in u || "VPN" in u || "BLUETOOTH" in u || "NEARBY" in u -> "附近设备"
+                "USAGE" in u || "PACKAGE" in u || "INSTALL" in u || "ALERT_WINDOW" in u || "SETTINGS" in u ||
+                    "BACKGROUND" in u || "FOREGROUND" in u || "ALARM" in u || "WAKE" in u || "VIBRATE" in u ||
+                    "PICTURE_IN_PICTURE" in u -> "系统项"
                 else -> "其他"
             }
         }

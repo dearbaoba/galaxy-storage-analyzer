@@ -99,6 +99,14 @@ class ShellUserService : IShellService.Stub() {
         return run(arrayOf("appops", "set", "--user", "0", packageName, op, mode))
     }
 
+    override fun appopsQuery(op: String): String {
+        if (!opOk(op)) return "ERR rejected"
+        val script = MODE_ORDER.joinToString("; ") { mode ->
+            "echo MODE $mode; appops query-op --user 0 $op $mode 2>&1 || cmd appops query-op --user 0 $op $mode 2>&1"
+        }
+        return run(arrayOf("sh", "-c", script), 20)
+    }
+
     override fun shellUid(): Int = android.os.Process.myUid()
 
     override fun trimCaches(): String {
@@ -156,10 +164,10 @@ class ShellUserService : IShellService.Stub() {
         return "cleared $removed"
     }
 
-    private fun run(argv: Array<String>): String {
+    private fun run(argv: Array<String>, timeoutSec: Long = 8): String {
         return try {
             val process = Runtime.getRuntime().exec(argv)
-            val finished = process.waitFor(8, TimeUnit.SECONDS)
+            val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
             val text = process.inputStream.bufferedReader().readText() + "\n" + process.errorStream.bufferedReader().readText()
             if (!finished) {
                 process.destroy()
@@ -196,6 +204,7 @@ class ShellUserService : IShellService.Stub() {
         private val PKG = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
         private val OP = Regex("^[A-Za-z0-9_.:]+$")
         val MODES = setOf("allow", "ignore", "deny", "default", "foreground")
+        val MODE_ORDER = listOf("allow", "ignore", "deny", "default", "foreground")
         private val PROTECTED = setOf(
             "android",
             "com.android.systemui",

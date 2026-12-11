@@ -65,6 +65,16 @@ class Privilege(private val context: Context) {
         }
     }
 
+    fun appopsQuery(op: String): String? {
+        val service = bind() ?: return null
+        return try {
+            service.appopsQuery(op)
+        } catch (_: Throwable) {
+            clear()
+            null
+        }
+    }
+
     fun packageCommand(action: String, packageName: String): String? {
         val service = bind() ?: return null
         return try {
