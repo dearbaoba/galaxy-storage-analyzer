@@ -96,7 +96,12 @@ fun PermsScreen(state: Snapshot, vm: AppViewModel, onOpen: (String) -> Unit) {
         if (choice?.kind == "op") vm.loadOpModes(choice.key)
     }
     val rows = rowsOf(state, choice, self)
-    val buckets = if (choice?.kind == "op") opModes else listOf("granted" to "已授予", "extra" to "可能非必要", "missing" to "未授予")
+    val buckets = if (choice?.kind == "op") {
+        opModes
+    } else {
+        val base = listOf("granted" to "已授予", "extra" to "可能非必要", "missing" to "未授予")
+        if (rows.any { it.bucket == "blocked" }) base + ("blocked" to "已限制") else base
+    }
     val counts = buckets.associate { (id, _) -> id to rows.count { it.bucket == id } }
     val active = bucket?.takeIf { it in counts } ?: buckets.firstOrNull { (counts[it.first] ?: 0) > 0 }?.first ?: buckets.first().first
     val shown = rows.filter { it.bucket == active }.filter {
@@ -203,7 +208,7 @@ fun PermsScreen(state: Snapshot, vm: AppViewModel, onOpen: (String) -> Unit) {
                             if (choice.kind == "rt") {
                                 TextButton(
                                     onClick = { confirm = "grant" },
-                                    enabled = connected && active == "missing" && pickedPkgs.isNotEmpty() && !state.permBusy,
+                                    enabled = connected && (active == "missing" || active == "blocked") && pickedPkgs.isNotEmpty() && !state.permBusy,
                                 ) { Text("授予") }
                                 Button(
                                     onClick = { confirm = "revoke" },
@@ -248,8 +253,10 @@ fun PermsScreen(state: Snapshot, vm: AppViewModel, onOpen: (String) -> Unit) {
             title = { Text(if (pending == "revoke") "收回${choice.label}" else "授予${choice.label}") },
             text = {
                 Text(
-                    if (choice.key in RuntimePerms.NAMES) "通过 Shizuku ${if (pending == "revoke") "收回" else "授予"} ${targets.size} 个应用的这一项。改不了的会跳过。"
-                    else "这一项不是能批量改的运行时权限。",
+                    if (choice.key in RuntimePerms.NAMES) {
+                        if (pending == "revoke") "先尝试收回 ${targets.size} 个应用的运行时权限。三星若拒绝，就改为把对应 AppOps 设为忽略，回读一致才算改成。"
+                        else "先尝试授予 ${targets.size} 个应用的运行时权限。系统拒绝时，改为把对应 AppOps 设为允许。"
+                    } else "这一项不是能批量改的运行时权限。",
                 )
             },
             confirmButton = {
@@ -270,7 +277,16 @@ private fun choicesOf(apps: List<AppRow>): List<Choice> {
     val runtime = apps.flatMap { it.permissions }
         .filter { it.sensitive || it.name in RuntimePerms.NAMES }
         .distinctBy { it.name }
-        .map { perm -> Choice("rt:${perm.name}", "rt", perm.name, perm.label, perm.group, perm.description) }
+        .map { perm ->
+            Choice(
+                "rt:${perm.name}",
+                "rt",
+                perm.name,
+                RuntimePerms.short(perm.name, perm.label),
+                perm.group,
+                perm.description,
+            )
+        }
     val labels = runtime.map { it.label }.toSet()
     val ops = AppOpsClient.catalog().map { op ->
         val described = AppOpsClient.describe(op)
@@ -287,6 +303,11 @@ private fun rowsOf(state: Snapshot, choice: Choice?, self: String): List<RowItem
             if (app.packageName == self) return@mapNotNull null
             val perm = app.permissions.find { it.name == choice.key } ?: return@mapNotNull null
             val extra = if (perm.granted) Necessity.note(app.packageName, app.label, app.isSystem, app.appCategory, perm.name, perm.group) else null
+            val blocked = perm.granted && "${app.packageName}|${perm.name}" in state.opBlocks
+            val label = RuntimePerms.short(perm.name, perm.label)
+            if (blocked) {
+                return@mapNotNull listOf(RowItem("blocked", Listed(app, app.packageName, "AppOps 已忽略", extra)))
+            }
             val bucket = when {
                 extra != null -> "extra"
                 perm.granted -> "granted"
@@ -294,8 +315,8 @@ private fun rowsOf(state: Snapshot, choice: Choice?, self: String): List<RowItem
                 else -> return@mapNotNull null
             }
             val also = if (bucket == "extra") "granted" else null
-            listOf(RowItem(bucket, Listed(app, app.packageName, perm.label, extra))) +
-                (also?.let { listOf(RowItem(it, Listed(app, app.packageName, perm.label, extra))) } ?: emptyList())
+            listOf(RowItem(bucket, Listed(app, app.packageName, label, extra))) +
+                (also?.let { listOf(RowItem(it, Listed(app, app.packageName, label, extra))) } ?: emptyList())
         }.flatten()
     }
     val query = state.opQuery?.takeIf { it.op == choice.key && !it.loading && !it.failed } ?: return emptyList()

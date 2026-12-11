@@ -170,6 +170,7 @@ data class Snapshot(
     val shellUid: Int? = null,
     val permBusy: Boolean = false,
     val opQuery: OpQuery? = null,
+    val opBlocks: Set<String> = emptySet(),
     val actionLog: List<String> = emptyList(),
 )
 

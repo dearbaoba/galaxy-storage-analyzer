@@ -131,7 +131,14 @@ class ShellUserService : IShellService.Stub() {
         if (action != "grant" && action != "revoke") return "ERR rejected"
         if (!pkgOk(packageName) || packageName in PROTECTED) return "ERR protected"
         if (permission !in RuntimePerms.NAMES) return "ERR rejected"
-        return run(arrayOf("pm", action, "--user", "0", packageName, permission))
+        val cmd = runCode(arrayOf("pm", action, "--user", "0", packageName, permission))
+        val bad = cmd.code != 0 ||
+            cmd.text.contains("Exception", true) ||
+            cmd.text.contains("Security", true) ||
+            cmd.text.contains("Error:", true) ||
+            cmd.text.contains("not a changeable", true) ||
+            cmd.text.contains("has not requested", true)
+        return if (bad) "ERR ${cmd.code} ${cmd.text.replace('\n', ' ').take(160)}" else "OK"
     }
 
     override fun clearAppCache(packageName: String): String {
@@ -165,18 +172,25 @@ class ShellUserService : IShellService.Stub() {
     }
 
     private fun run(argv: Array<String>, timeoutSec: Long = 8): String {
+        val cmd = runCode(argv, timeoutSec)
+        return if (cmd.code == 124) "ERR timeout" else cmd.text.take(48_000)
+    }
+
+    private class Cmd(val code: Int, val text: String)
+
+    private fun runCode(argv: Array<String>, timeoutSec: Long = 8): Cmd {
         return try {
             val process = Runtime.getRuntime().exec(argv)
             val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
-            val text = process.inputStream.bufferedReader().readText() + "\n" + process.errorStream.bufferedReader().readText()
+            val text = (process.inputStream.bufferedReader().readText() + "\n" + process.errorStream.bufferedReader().readText()).trim()
             if (!finished) {
                 process.destroy()
-                "ERR timeout"
+                Cmd(124, "ERR timeout")
             } else {
-                text.take(48_000)
+                Cmd(process.exitValue(), text)
             }
         } catch (t: Throwable) {
-            "ERR ${t.javaClass.simpleName}"
+            Cmd(1, t.javaClass.simpleName ?: "error")
         }
     }
 

@@ -2,7 +2,7 @@
 
 Android 存储分析、应用管理、权限查看和文件清理。界面为中文。
 
-当前版本 **1.0.11**（versionCode 111）。安装包在 [Releases](https://github.com/dearbaoba/galaxy-storage-analyzer/releases)。
+当前版本 **1.0.12**（versionCode 112）。安装包在 [Releases](https://github.com/dearbaoba/galaxy-storage-analyzer/releases)。
 
 ## 能做什么
 

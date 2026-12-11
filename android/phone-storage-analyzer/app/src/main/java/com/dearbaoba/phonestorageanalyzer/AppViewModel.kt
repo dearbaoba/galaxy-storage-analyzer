@@ -399,54 +399,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun runtimePerm(action: String, pkg: String, permission: String) {
-        if (permission !in RuntimePerms.NAMES) {
-            _ui.value = _ui.value.copy(message = "这项权限不在可改范围内。")
-            return
-        }
-        if (_ui.value.shizuku != ShizukuKind.CONNECTED) {
-            _ui.value = _ui.value.copy(message = "需要已连接的 Shizuku。没有连接时不会改权限。")
-            return
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            val text = Privilege(getApplication()).runtimePerm(action, pkg, permission)?.trim().orEmpty()
-            val success = !text.startsWith("ERR") &&
-                !text.contains("Exception") &&
-                !text.contains("Security") &&
-                !text.contains("Error") &&
-                !text.contains("not a changeable") &&
-                !text.contains("has not requested")
-            val granted = action == "grant"
-            val message = if (!success) {
-                "没有改成。${text.ifBlank { "系统拒绝了这项权限" }.take(80)}"
-            } else if (granted) {
-                "已授予。重新打开那个应用后才会生效。"
-            } else {
-                "已收回。重新打开那个应用后才会生效。"
-            }
-            withContext(Dispatchers.Main) {
-                val apps = if (!success) {
-                    _ui.value.apps
-                } else {
-                    _ui.value.apps.map { app ->
-                        if (app.packageName != pkg) app
-                        else {
-                            val perms = app.permissions.map { if (it.name == permission) it.copy(granted = granted) else it }
-                            app.copy(
-                                permissions = perms,
-                                grantedSensitive = perms.count { it.sensitive && it.granted },
-                                declaredNotGrantedSensitive = perms.count { it.sensitive && !it.granted },
-                            )
-                        }
-                    }
-                }
-                _ui.value = _ui.value.copy(
-                    apps = apps,
-                    sensitiveGranted = apps.sumOf { it.grantedSensitive },
-                    message = message,
-                )
-                log(message)
-            }
-        }
+        runtimePermBatch(action, listOf(pkg to permission))
     }
 
     fun runtimePermBatch(action: String, items: List<Pair<String, String>>) {
@@ -470,55 +423,83 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(permBusy = true, message = "正在通过 Shizuku 修改 ${unique.size} 项权限…")
         viewModelScope.launch(Dispatchers.IO) {
             val privilege = Privilege(getApplication())
-            val changed = mutableListOf<Pair<String, String>>()
-            var failed = 0
+            val runtimeOk = mutableSetOf<Pair<String, String>>()
+            val appopsOk = mutableSetOf<Pair<String, String>>()
+            var firstError = ""
+            val mode = if (action == "grant") "allow" else "ignore"
             try {
                 for ((pkg, permission) in unique) {
                     val text = privilege.runtimePerm(action, pkg, permission)?.trim().orEmpty()
-                    val success = text.isNotEmpty() &&
-                        !text.startsWith("ERR") &&
-                        !text.contains("Exception") &&
-                        !text.contains("Security") &&
-                        !text.contains("Error") &&
-                        !text.contains("not a changeable") &&
-                        !text.contains("has not requested")
-                    if (success) changed += pkg to permission else failed++
+                    if (text == "OK") {
+                        runtimeOk += pkg to permission
+                        for (op in RuntimePerms.ops(permission)) privilege.appopsSet(pkg, op, mode)
+                    } else if (firstError.isBlank()) {
+                        firstError = text.removePrefix("ERR").trim()
+                    }
+                }
+                val pending = unique.filter { it !in runtimeOk }
+                for ((permission, pairs) in pending.groupBy { it.second }) {
+                    val ops = RuntimePerms.ops(permission)
+                    if (ops.isEmpty()) continue
+                    for ((pkg, _) in pairs) {
+                        for (op in ops) privilege.appopsSet(pkg, op, mode)
+                    }
+                    val parsed = AppOpsClient.parseQuery(ops.first(), privilege.appopsQuery(ops.first()))
+                    val want = if (action == "revoke") setOf("ignore", "deny") else setOf("allow")
+                    if (parsed.failed && firstError.isBlank()) firstError = parsed.note.orEmpty()
+                    for ((pkg, _) in pairs) {
+                        val now = parsed.packages.find { it.packageName == pkg }?.mode
+                        if (now in want) appopsOk += pkg to permission
+                    }
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
                 withContext(Dispatchers.Main) { _ui.value = _ui.value.copy(permBusy = false) }
                 throw kotlinx.coroutines.CancellationException()
             } catch (_: Throwable) {
-                failed += (unique.size - changed.size - failed).coerceAtLeast(0)
+                if (firstError.isBlank()) firstError = "修改中断"
             }
             val granted = action == "grant"
             withContext(Dispatchers.Main) {
-                val changedSet = changed.toSet()
-                val apps = if (changedSet.isEmpty()) {
-                    _ui.value.apps
-                } else {
-                    _ui.value.apps.map { app ->
-                        if (changedSet.none { it.first == app.packageName }) app
-                        else {
-                            val perms = app.permissions.map { perm ->
-                                if ((app.packageName to perm.name) in changedSet) perm.copy(granted = granted) else perm
-                            }
-                            app.copy(
-                                permissions = perms,
-                                grantedSensitive = perms.count { it.sensitive && it.granted },
-                                declaredNotGrantedSensitive = perms.count { it.sensitive && !it.granted },
-                            )
+                val apps = _ui.value.apps.map { app ->
+                    val hit = unique.filter { it.first == app.packageName }
+                    if (hit.isEmpty()) app
+                    else {
+                        val perms = app.permissions.map { perm ->
+                            if (app.packageName to perm.name in runtimeOk) perm.copy(granted = granted) else perm
                         }
+                        app.copy(
+                            permissions = perms,
+                            grantedSensitive = perms.count { it.sensitive && it.granted },
+                            declaredNotGrantedSensitive = perms.count { it.sensitive && !it.granted },
+                        )
                     }
                 }
-                val verb = if (granted) "授予" else "收回"
+                val blocks = _ui.value.opBlocks.toMutableSet()
+                for ((pkg, permission) in unique) {
+                    val key = "$pkg|$permission"
+                    when {
+                        pkg to permission in runtimeOk -> blocks.remove(key)
+                        pkg to permission in appopsOk && !granted -> blocks.add(key)
+                        pkg to permission in appopsOk && granted -> blocks.remove(key)
+                    }
+                }
+                val failed = unique.size - runtimeOk.size - appopsOk.size
+                val reason = firstError.replace('\n', ' ').take(80)
                 val message = when {
-                    changed.isEmpty() -> "没有改成。系统拒绝了这些权限，不会当成已改。"
-                    failed == 0 -> "已$verb ${changed.size} 项。重新打开那些应用后才会生效。"
-                    else -> "已$verb ${changed.size} 项，没改成 $failed 项。没改成的不会当成已改。"
+                    runtimeOk.isNotEmpty() && failed <= 0 && appopsOk.isEmpty() ->
+                        if (granted) "已授予 ${runtimeOk.size} 项。重新打开那些应用后才会生效。"
+                        else "已收回 ${runtimeOk.size} 项。重新打开那些应用后才会生效。"
+                    runtimeOk.isEmpty() && appopsOk.isNotEmpty() && failed <= 0 ->
+                        if (granted) "系统拒绝直接授予。已把 ${appopsOk.size} 个应用的 AppOps 改成允许，回读一致。系统设置里可能仍显示未授予。"
+                        else "系统拒绝直接收回。已把 ${appopsOk.size} 个应用的 AppOps 改成忽略，回读一致。应用再访问会被拒绝，系统设置里可能仍显示已授予。"
+                    runtimeOk.isEmpty() && appopsOk.isEmpty() ->
+                        "没有改成。${reason.ifBlank { "系统拒绝了这些权限" }} 不会当成已改。"
+                    else -> "运行时改成 ${runtimeOk.size} 项，AppOps 改成 ${appopsOk.size} 项，没改成 $failed 项。${reason}"
                 }
                 _ui.value = _ui.value.copy(
                     apps = apps,
                     sensitiveGranted = apps.sumOf { it.grantedSensitive },
+                    opBlocks = blocks,
                     permBusy = false,
                     message = message,
                 )
