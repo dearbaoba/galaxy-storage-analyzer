@@ -161,7 +161,8 @@ fun PermsScreen(state: Snapshot, vm: AppViewModel, onOpen: (String) -> Unit) {
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (shown.isEmpty()) item { Muted(if (choice.kind == "op") "这一分类里没有单独记录的应用。" else "这一分类里没有应用。") }
+                        val failedOp = choice.kind == "op" && state.opQuery?.op == choice.key && state.opQuery.failed
+                        if (!failedOp && shown.isEmpty()) item { Muted(if (choice.kind == "op") "这一分类里没有单独记录的应用。" else "这一分类里没有应用。") }
                         items(shown, key = { it.row.packageName + active + choice.id }) { item ->
                             val on = item.row.packageName in selected
                             Surface(

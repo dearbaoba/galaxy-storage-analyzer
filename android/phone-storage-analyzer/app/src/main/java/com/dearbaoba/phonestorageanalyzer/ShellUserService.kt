@@ -104,10 +104,15 @@ class ShellUserService : IShellService.Stub() {
         if (!opOk(op)) return "ERR rejected"
         val now = android.os.SystemClock.elapsedRealtime()
         var dump = dumpCache
-        if (dump == null || now - dumpAt > 20_000L) {
-            dump = run(arrayOf("dumpsys", "appops"), 20, 12_000_000)
-            if (dump.startsWith("ERR") || !dump.contains("Package ")) return if (dump.startsWith("ERR")) dump else "ERR dumpsys"
+        if (dump == null || dumpOp != op || now - dumpAt > 20_000L) {
+            dump = run(arrayOf("dumpsys", "appops", "--op", op), 12, 2_000_000)
+            if (!dump.startsWith("ERR") && !dump.contains("Package ") && dump.contains("Unknown argument", true)) {
+                dump = run(arrayOf("dumpsys", "appops"), 20, 8_000_000)
+            }
+            if (dump.startsWith("ERR")) return dump
+            if (!dump.contains("Package ")) return "ERR dumpsys"
             dumpCache = dump
+            dumpOp = op
             dumpAt = now
         }
         return filterDump(dump, op)
@@ -234,14 +239,31 @@ class ShellUserService : IShellService.Stub() {
 
     private fun runCode(argv: Array<String>, timeoutSec: Long = 8, maxChars: Int = 48_000): Cmd {
         return try {
-            val process = Runtime.getRuntime().exec(argv)
+            val process = ProcessBuilder(*argv).redirectErrorStream(true).start()
+            val buffer = StringBuilder()
+            val reader = Thread {
+                try {
+                    process.inputStream.bufferedReader().use { input ->
+                        val chunk = CharArray(8192)
+                        while (true) {
+                            val count = input.read(chunk)
+                            if (count < 0) break
+                            if (buffer.length < maxChars) buffer.append(chunk, 0, minOf(count, maxChars - buffer.length))
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            reader.isDaemon = true
+            reader.start()
             val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
-            val text = (process.inputStream.bufferedReader().readText() + "\n" + process.errorStream.bufferedReader().readText()).trim()
             if (!finished) {
-                process.destroy()
+                process.destroyForcibly()
+                reader.join(500)
                 Cmd(124, "ERR timeout")
             } else {
-                Cmd(process.exitValue(), text.take(maxChars))
+                reader.join(2_000)
+                Cmd(process.exitValue(), buffer.toString().trim())
             }
         } catch (t: Throwable) {
             Cmd(1, t.javaClass.simpleName ?: "error")
@@ -274,6 +296,7 @@ class ShellUserService : IShellService.Stub() {
         val MODES = setOf("allow", "ignore", "deny", "default", "foreground")
         val MODE_ORDER = listOf("allow", "ignore", "deny", "default", "foreground")
         @Volatile var dumpCache: String? = null
+        @Volatile var dumpOp: String? = null
         @Volatile var dumpAt: Long = 0L
         private val PROTECTED = setOf(
             "android",
