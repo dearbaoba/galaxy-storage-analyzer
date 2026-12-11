@@ -12,16 +12,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Search
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -80,18 +77,15 @@ fun PermsScreen(state: Snapshot, vm: AppViewModel, onOpen: (String) -> Unit) {
     val categories = remember(choices) {
         choices.map { it.group }.distinct().sortedWith(compareBy({ name -> categoryOrder.indexOf(name).let { if (it < 0) 100 else it } }, { it }))
     }
-    var category by remember(categories.joinToString()) { mutableStateOf(categories.firstOrNull { it == "位置" } ?: categories.firstOrNull().orEmpty()) }
-    var query by remember { mutableStateOf("") }
-    var picked by remember { mutableStateOf<String?>(null) }
+    var category by remember(categories.joinToString()) { mutableStateOf(categories.firstOrNull().orEmpty()) }
+    var picked by remember(categories.joinToString()) {
+        mutableStateOf(choices.firstOrNull { it.group == categories.firstOrNull().orEmpty() }?.id)
+    }
     var bucket by remember(picked) { mutableStateOf<String?>(null) }
     var selected by remember(picked, bucket) { mutableStateOf(setOf<String>()) }
     var confirm by remember { mutableStateOf<String?>(null) }
     val choice = choices.find { it.id == picked }
-    val q = query.trim()
-    val visibleChoices = choices.filter { item ->
-        if (choice != null || q.isEmpty()) item.group == category
-        else item.label.contains(q, true) || item.key.contains(q, true)
-    }
+    val visibleChoices = choices.filter { it.group == category }
     LaunchedEffect(choice?.id, connected) {
         if (choice?.kind == "op") vm.loadOpModes(choice.key)
     }
@@ -104,37 +98,48 @@ fun PermsScreen(state: Snapshot, vm: AppViewModel, onOpen: (String) -> Unit) {
     }
     val counts = buckets.associate { (id, _) -> id to rows.count { it.bucket == id } }
     val active = bucket?.takeIf { it in counts } ?: buckets.firstOrNull { (counts[it.first] ?: 0) > 0 }?.first ?: buckets.first().first
-    val shown = rows.filter { it.bucket == active }.filter {
-        q.isEmpty() || choice == null || it.row.packageName.contains(q, true) || (it.row.app?.label ?: "").contains(q, true)
-    }
+    val shown = rows.filter { it.bucket == active }
     val pickedPkgs = shown.map { it.row.packageName }.filter { it in selected }.toSet()
     Column(Modifier.fillMaxSize()) {
         TopAppBar(title = { Text("权限") })
         if (!state.scanned) {
-            Muted("先在总览里扫描。这里不会编一份权限清单。")
+            Text(
+                "先在总览里扫描。这里不会编一份权限清单。",
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         } else {
             Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                    label = { Text(if (choice == null) "搜索权限" else "搜索应用") },
-                )
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     categories.forEach { name ->
-                        FilterChip(selected = category == name, onClick = { category = name }, label = { Text(name) })
+                        FilterChip(
+                            selected = category == name,
+                            onClick = {
+                                category = name
+                                picked = choices.firstOrNull { it.group == name }?.id
+                            },
+                            label = { Text(name, maxLines = 1) },
+                        )
                     }
                 }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     visibleChoices.forEach { item ->
-                        FilterChip(selected = picked == item.id, onClick = { picked = item.id; query = "" }, label = { Text(item.label) })
+                        FilterChip(
+                            selected = picked == item.id,
+                            onClick = { picked = item.id },
+                            label = { Text(item.label, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 148.dp)) },
+                        )
                     }
                 }
             }
             if (choice == null) {
-                Muted("先选一项权限。运行时权限按已授予、可能非必要、未授予列出。带「系统项」的是 Shizuku 的 AppOps，按允许、忽略、拒绝、仅前台、系统默认分类。")
+                Text(
+                    "这个分类里没有可列出的权限。",
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             } else {
                 Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(choice.label, fontWeight = FontWeight.SemiBold)
@@ -154,7 +159,12 @@ fun PermsScreen(state: Snapshot, vm: AppViewModel, onOpen: (String) -> Unit) {
                     state.opQuery?.takeIf { choice.kind == "op" && it.op == choice.key }?.note?.let { Muted(it) }
                 }
                 if (choice.kind == "op" && state.opQuery?.op == choice.key && state.opQuery.loading) {
-                    Muted("正在读取允许、忽略、拒绝、仅前台和系统默认。")
+                    Text(
+                        "正在读取。",
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 } else {
                     LazyColumn(
                         Modifier.weight(1f).padding(horizontal = 20.dp),
@@ -204,7 +214,7 @@ fun PermsScreen(state: Snapshot, vm: AppViewModel, onOpen: (String) -> Unit) {
                         }
                     }
                     Surface(tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
-                        Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                             TextButton(
                                 onClick = {
                                     selected = if (pickedPkgs.size == shown.size && shown.isNotEmpty()) emptySet() else shown.map { it.row.packageName }.toSet()
