@@ -145,6 +145,7 @@ fun PermsScreen(state: Snapshot, vm: AppViewModel, onOpen: (String) -> Unit) {
                         }
                     }
                     if (choice.kind == "op" && !connected) Muted("未连接 Shizuku。到「我的」连接后才能读取和批量修改这一项。")
+                    else if (choice.kind == "op") Muted("和详情同一套：只看这个应用自己的模式，不看 UID 上的另一套。")
                     state.opQuery?.takeIf { choice.kind == "op" && it.op == choice.key }?.note?.let { Muted(it) }
                 }
                 if (choice.kind == "op" && state.opQuery?.op == choice.key && state.opQuery.loading) {

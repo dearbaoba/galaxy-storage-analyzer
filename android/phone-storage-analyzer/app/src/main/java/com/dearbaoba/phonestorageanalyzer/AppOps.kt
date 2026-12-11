@@ -246,27 +246,23 @@ class AppOpsClient(private val context: Context) {
             if (raw == null) {
                 return OpQuery(op, failed = true, note = "没有读到。若刚更新过应用，请到「我的」重新打开 Shizuku 后再试。")
             }
-            if (raw.contains("Unknown command") || raw.contains("not found") && raw.contains("query-op")) {
-                return OpQuery(op, failed = true, note = "这台系统列不出这项的分类。")
+            if (raw.startsWith("ERR")) {
+                return OpQuery(op, failed = true, note = "没有列出来。${raw.take(80)}")
             }
             val found = linkedMapOf<String, String>()
-            var mode = ""
-            val pkg = Regex("""[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+""")
+            var pkgName = ""
             for (line in raw.lineSequence()) {
                 val trimmed = line.trim()
-                if (trimmed.startsWith("MODE ")) {
-                    mode = trimmed.removePrefix("MODE ").substringBefore(' ').lowercase()
+                if (trimmed.startsWith("PKG ")) {
+                    pkgName = trimmed.removePrefix("PKG ").trim()
                     continue
                 }
-                if (mode !in ShellUserService.MODES) continue
-                if (trimmed.isEmpty() || trimmed.startsWith("No operations") || trimmed.startsWith("Uid mode") || trimmed.startsWith("Error") || trimmed.startsWith("Bad") || trimmed.startsWith("Exception")) {
-                    continue
-                }
-                val name = pkg.find(trimmed)?.value ?: continue
-                if (name !in found) found[name] = mode
-            }
-            if (found.isEmpty() && (raw.contains("ERR ") || raw.contains("SecurityException"))) {
-                return OpQuery(op, failed = true, note = "系统拒绝列出这项。")
+                if (pkgName.isEmpty() || trimmed.isEmpty() || trimmed.startsWith("Uid mode") || trimmed.startsWith("No operations")) continue
+                val head = trimmed.substringBefore(';').trim()
+                val name = head.substringBefore(':').trim()
+                val mode = head.substringAfter(':', "").trim().substringBefore(' ').lowercase()
+                if (!name.equals(op, true) || mode !in ShellUserService.MODES || pkgName in found) continue
+                found[pkgName] = mode
             }
             return OpQuery(op, packages = found.map { OpPackage(it.key, it.value) })
         }

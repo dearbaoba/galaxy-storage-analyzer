@@ -101,10 +101,8 @@ class ShellUserService : IShellService.Stub() {
 
     override fun appopsQuery(op: String): String {
         if (!opOk(op)) return "ERR rejected"
-        val script = MODE_ORDER.joinToString("; ") { mode ->
-            "echo MODE $mode; appops query-op --user 0 $op $mode 2>&1 || cmd appops query-op --user 0 $op $mode 2>&1"
-        }
-        return run(arrayOf("sh", "-c", script), 20)
+        val script = "pm list packages --user 0 | while IFS= read -r line; do pkg=\${line#package:}; echo \"PKG \$pkg\"; appops get --user 0 \"\$pkg\" $op 2>&1; done"
+        return run(arrayOf("sh", "-c", script), 90, 1_500_000)
     }
 
     override fun shellUid(): Int = android.os.Process.myUid()
@@ -171,14 +169,14 @@ class ShellUserService : IShellService.Stub() {
         return "cleared $removed"
     }
 
-    private fun run(argv: Array<String>, timeoutSec: Long = 8): String {
-        val cmd = runCode(argv, timeoutSec)
-        return if (cmd.code == 124) "ERR timeout" else cmd.text.take(48_000)
+    private fun run(argv: Array<String>, timeoutSec: Long = 8, maxChars: Int = 48_000): String {
+        val cmd = runCode(argv, timeoutSec, maxChars)
+        return if (cmd.code == 124) "ERR timeout" else cmd.text
     }
 
     private class Cmd(val code: Int, val text: String)
 
-    private fun runCode(argv: Array<String>, timeoutSec: Long = 8): Cmd {
+    private fun runCode(argv: Array<String>, timeoutSec: Long = 8, maxChars: Int = 48_000): Cmd {
         return try {
             val process = Runtime.getRuntime().exec(argv)
             val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
@@ -187,7 +185,7 @@ class ShellUserService : IShellService.Stub() {
                 process.destroy()
                 Cmd(124, "ERR timeout")
             } else {
-                Cmd(process.exitValue(), text)
+                Cmd(process.exitValue(), text.take(maxChars))
             }
         } catch (t: Throwable) {
             Cmd(1, t.javaClass.simpleName ?: "error")
