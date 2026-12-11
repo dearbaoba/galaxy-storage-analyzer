@@ -250,19 +250,10 @@ class AppOpsClient(private val context: Context) {
                 return OpQuery(op, failed = true, note = "没有列出来。${raw.take(80)}")
             }
             val found = linkedMapOf<String, String>()
-            var pkgName = ""
             for (line in raw.lineSequence()) {
-                val trimmed = line.trim()
-                if (trimmed.startsWith("PKG ")) {
-                    pkgName = trimmed.removePrefix("PKG ").trim()
-                    continue
-                }
-                if (pkgName.isEmpty() || trimmed.isEmpty() || trimmed.startsWith("Uid mode") || trimmed.startsWith("No operations")) continue
-                val head = trimmed.substringBefore(';').trim()
-                val name = head.substringBefore(':').trim()
-                val mode = head.substringAfter(':', "").trim().substringBefore(' ').lowercase()
-                if (!name.equals(op, true) || mode !in ShellUserService.MODES || pkgName in found) continue
-                found[pkgName] = mode
+                val parts = line.trim().split(' ')
+                if (parts.size != 2 || '.' !in parts[0] || parts[1] !in ShellUserService.MODES || parts[0] in found) continue
+                found[parts[0]] = parts[1]
             }
             return OpQuery(op, packages = found.map { OpPackage(it.key, it.value) })
         }

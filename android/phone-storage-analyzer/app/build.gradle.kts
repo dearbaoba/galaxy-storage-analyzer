@@ -12,8 +12,8 @@ android {
         applicationId = "com.dearbaoba.phonestorageanalyzer"
         minSdk = 31
         targetSdk = 35
-        versionCode = 113
-        versionName = "1.0.13"
+        versionCode = 114
+        versionName = "1.0.14"
         vectorDrawables { useSupportLibrary = true }
     }
 
@@ -21,8 +21,8 @@ android {
     productFlavors {
         create("fullvis") {
             dimension = "visibility"
-            versionCode = 113
-            versionName = "1.0.13"
+            versionCode = 114
+            versionName = "1.0.14"
             buildConfigField("boolean", "FULL_VIS", "true")
         }
         create("limitedvis") {

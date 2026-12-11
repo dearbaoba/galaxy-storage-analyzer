@@ -96,13 +96,21 @@ class ShellUserService : IShellService.Stub() {
 
     override fun appopsSet(packageName: String, op: String, mode: String): String {
         if (!pkgOk(packageName) || !opOk(op) || mode !in MODES) return "ERR rejected"
+        dumpCache = null
         return run(arrayOf("appops", "set", "--user", "0", packageName, op, mode))
     }
 
     override fun appopsQuery(op: String): String {
         if (!opOk(op)) return "ERR rejected"
-        val script = "pm list packages --user 0 | while IFS= read -r line; do pkg=\${line#package:}; echo \"PKG \$pkg\"; appops get --user 0 \"\$pkg\" $op 2>&1; done"
-        return run(arrayOf("sh", "-c", script), 90, 1_500_000)
+        val now = android.os.SystemClock.elapsedRealtime()
+        var dump = dumpCache
+        if (dump == null || now - dumpAt > 20_000L) {
+            dump = run(arrayOf("dumpsys", "appops"), 20, 12_000_000)
+            if (dump.startsWith("ERR") || !dump.contains("Package ")) return if (dump.startsWith("ERR")) dump else "ERR dumpsys"
+            dumpCache = dump
+            dumpAt = now
+        }
+        return filterDump(dump, op)
     }
 
     override fun shellUid(): Int = android.os.Process.myUid()
@@ -169,6 +177,54 @@ class ShellUserService : IShellService.Stub() {
         return "cleared $removed"
     }
 
+    private fun filterDump(dump: String, op: String): String {
+        val out = StringBuilder()
+        var pkg: String? = null
+        var userOk = true
+        var waitMode = false
+        val uidLine = Regex("""^Uid\s+(\S+):$""")
+        for (line in dump.lineSequence()) {
+            val trimmed = line.trim()
+            val uid = uidLine.matchEntire(trimmed)
+            if (uid != null) {
+                pkg = null
+                waitMode = false
+                val token = uid.groupValues[1]
+                val number = token.toIntOrNull()
+                userOk = token.startsWith("u0") || (number != null && number < 100_000)
+                continue
+            }
+            if (!userOk) continue
+            if (trimmed.startsWith("Package ")) {
+                pkg = trimmed.removePrefix("Package ").substringBefore(' ').removeSuffix(":")
+                waitMode = false
+                continue
+            }
+            val current = pkg ?: continue
+            if (waitMode) {
+                if (trimmed.startsWith("mode=")) {
+                    val mode = trimmed.removePrefix("mode=").substringBefore(' ').substringBefore(',').lowercase()
+                    if (mode in MODES) out.append(current).append(' ').append(mode).append('\n')
+                }
+                waitMode = false
+                continue
+            }
+            if (!trimmed.startsWith(op)) continue
+            val boundary = trimmed.length == op.length || !trimmed[op.length].isLetterOrDigit() && trimmed[op.length] != '_'
+            if (!boundary) continue
+            val paren = trimmed.substringAfter('(', "").substringBefore(')', "").lowercase()
+            val inline = trimmed.substringAfter(':', "").trim().removePrefix("mode=").substringBefore(' ').lowercase()
+            val mode = when {
+                paren in MODES -> paren
+                inline in MODES -> inline
+                else -> ""
+            }
+            if (mode.isNotEmpty()) out.append(current).append(' ').append(mode).append('\n')
+            else waitMode = true
+        }
+        return out.toString()
+    }
+
     private fun run(argv: Array<String>, timeoutSec: Long = 8, maxChars: Int = 48_000): String {
         val cmd = runCode(argv, timeoutSec, maxChars)
         return if (cmd.code == 124) "ERR timeout" else cmd.text
@@ -217,6 +273,8 @@ class ShellUserService : IShellService.Stub() {
         private val OP = Regex("^[A-Za-z0-9_.:]+$")
         val MODES = setOf("allow", "ignore", "deny", "default", "foreground")
         val MODE_ORDER = listOf("allow", "ignore", "deny", "default", "foreground")
+        @Volatile var dumpCache: String? = null
+        @Volatile var dumpAt: Long = 0L
         private val PROTECTED = setOf(
             "android",
             "com.android.systemui",

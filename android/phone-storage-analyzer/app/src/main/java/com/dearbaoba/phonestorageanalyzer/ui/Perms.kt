@@ -140,8 +140,13 @@ fun PermsScreen(state: Snapshot, vm: AppViewModel, onOpen: (String) -> Unit) {
                     Text(choice.label, fontWeight = FontWeight.SemiBold)
                     Text(choice.blurb, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val loadingOp = choice.kind == "op" && state.opQuery?.let { it.op == choice.key && it.loading } == true
                         buckets.forEach { (id, label) ->
-                            FilterChip(selected = active == id, onClick = { bucket = id }, label = { Text("$label ${counts[id] ?: 0}") })
+                            FilterChip(
+                                selected = active == id,
+                                onClick = { bucket = id },
+                                label = { Text(if (loadingOp) label else "$label ${counts[id] ?: 0}") },
+                            )
                         }
                     }
                     if (choice.kind == "op" && !connected) Muted("未连接 Shizuku。到「我的」连接后才能读取和批量修改这一项。")
