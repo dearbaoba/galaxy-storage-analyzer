@@ -1,0 +1,770 @@
+package com.dearbaoba.phonestorageanalyzer
+
+import android.app.Application
+import android.app.PendingIntent
+import android.app.RecoverableSecurityException
+import android.content.Intent
+import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
+import java.io.File
+import java.security.MessageDigest
+
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+    private val prefs = Prefs(app)
+    private val scanner = Scanner(app, prefs)
+    private val _ui = MutableStateFlow(initial())
+    val ui: StateFlow<Snapshot> = _ui.asStateFlow()
+    private var job: Job? = null
+    private var pending: PendingIntent? = null
+    private var pendingUris: List<String> = emptyList()
+    private var pendingTrash: Boolean = false
+    private var pendingUntrash: Boolean = false
+
+    private val permListener = Shizuku.OnRequestPermissionResultListener { _, result ->
+        if (result == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            prefs.shizukuWasConnected = true
+        }
+        refreshAccess()
+    }
+
+    private val deadListener = Shizuku.OnBinderDeadListener { refreshAccess() }
+    private val receivedListener = Shizuku.OnBinderReceivedListener { refreshAccess() }
+
+    init {
+        try {
+            Shizuku.addRequestPermissionResultListener(permListener)
+            Shizuku.addBinderDeadListener(deadListener)
+            Shizuku.addBinderReceivedListener(receivedListener)
+        } catch (_: Throwable) {
+        }
+        refreshAccess()
+    }
+
+    fun refreshAccess() {
+        val app = getApplication<Application>()
+        val previous = _ui.value
+        val kind = Access.shizuku(app, prefs.shizukuWasConnected)
+        if (kind == ShizukuKind.CONNECTED) prefs.shizukuWasConnected = true
+        val dropped = previous.shizuku == ShizukuKind.CONNECTED && kind != ShizukuKind.CONNECTED
+        val apps = if (dropped) invalidateDirs(previous.apps) else previous.apps
+        val banner = if (dropped) "已断开，已回到未连接主态" else previous.message
+        _ui.value = previous.copy(
+            usageGranted = Access.usageGranted(app),
+            visual = Access.visual(app),
+            audioGranted = Access.audioGranted(app),
+            mesGranted = Access.mesGranted(),
+            mediaManage = Access.mediaManageGranted(app),
+            installAllowed = Access.installAllowed(app),
+            safCount = prefs.safUris.size,
+            safUris = prefs.safUris.toList(),
+            shizuku = kind,
+            researchEnabled = prefs.researchEnabled,
+            themeMode = prefs.themeMode,
+            onboardingDone = prefs.onboardingDone,
+            visibilityIncomplete = !BuildConfig.FULL_VIS,
+            apps = apps,
+            appOps = if (kind == ShizukuKind.CONNECTED) previous.appOps else null,
+            shellUid = if (kind == ShizukuKind.CONNECTED) previous.shellUid else null,
+            actionLog = prefs.actionLog,
+            message = banner,
+        )
+    }
+
+    fun finishOnboarding() {
+        prefs.onboardingDone = true
+        refreshAccess()
+    }
+
+    fun setResearch(enabled: Boolean) {
+        prefs.researchEnabled = enabled
+        if (!enabled) {
+            _ui.value = _ui.value.copy(researchEnabled = false, research = emptyMap(), researchBusy = null)
+        }
+        refreshAccess()
+    }
+
+    fun setTheme(mode: ThemeMode) {
+        prefs.themeMode = mode
+        refreshAccess()
+    }
+
+    fun rememberTree(uri: Uri) {
+        val app = getApplication<Application>()
+        try {
+            app.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        } catch (_: Throwable) {
+        }
+        prefs.safUris = prefs.safUris + uri.toString()
+        refreshAccess()
+        _ui.value = _ui.value.copy(message = "已记住这个文件夹，开始扫描。文件会出现在「已授权目录」。")
+        startScan()
+    }
+
+    fun forgetTree(uri: String) {
+        val app = getApplication<Application>()
+        try {
+            app.contentResolver.releasePersistableUriPermission(
+                Uri.parse(uri),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        } catch (_: Throwable) {
+        }
+        prefs.safUris = prefs.safUris - uri
+        refreshAccess()
+        val left = prefs.safUris.isNotEmpty()
+        _ui.value = _ui.value.copy(
+            files = _ui.value.files.filterNot { it.bucket == "saf" },
+            message = if (left) "已撤销这个文件夹。正在重新扫描其余授权目录。" else "已撤销文件夹。已授权目录里的文件已从列表去掉。",
+        )
+        if (left) startScan()
+    }
+
+    fun startScan() {
+        job?.cancel()
+        job = viewModelScope.launch {
+            try {
+                scanner.run(_ui.value) { snap -> _ui.value = snap }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                _ui.value = _ui.value.copy(
+                    running = false,
+                    cancelled = true,
+                    message = "扫描未完成。已保留完成的部分。",
+                )
+            } catch (t: Throwable) {
+                _ui.value = _ui.value.copy(
+                    running = false,
+                    message = "扫描中断：${t.javaClass.simpleName}。已保留完成的部分。",
+                )
+            }
+        }
+    }
+
+    fun cancelScan() {
+        job?.cancel()
+    }
+
+    fun consumeMessage() {
+        _ui.value = _ui.value.copy(message = null)
+    }
+
+    fun clearOwnCache() {
+        val app = getApplication<Application>()
+        try {
+            app.cacheDir?.deleteRecursively()
+            app.codeCacheDir?.deleteRecursively()
+            app.externalCacheDir?.deleteRecursively()
+            _ui.value = _ui.value.copy(message = "已清除本应用缓存。其他应用未改动。容量请再扫描一次核对。")
+            log("清除了本应用自己的缓存")
+        } catch (_: Throwable) {
+            _ui.value = _ui.value.copy(message = "没能清除本应用缓存。没有改动其他文件。")
+        }
+    }
+
+    fun stageTrash(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val (media, rest) = uris.partition { trashable(it) }
+        if (rest.isEmpty()) {
+            if (!openTrash(media)) openDelete(uris, "这些项目不能移入回收站，改为请系统确认永久删除。")
+            return
+        }
+        if (media.isEmpty()) {
+            openDelete(rest, "下载文件和安装包不能进回收站，改为请系统确认永久删除。")
+            return
+        }
+        if (openTrash(media)) {
+            _ui.value = _ui.value.copy(message = "图片、视频、音频会进回收站。其余 ${rest.size} 个下载文件请再点永久删除。")
+        } else {
+            openDelete(uris, "不能移入回收站，改为请系统确认永久删除。")
+        }
+    }
+
+    private fun trashable(uri: Uri): Boolean {
+        val value = uri.toString()
+        return "/images/" in value || "/video/" in value || "/audio/" in value
+    }
+
+    private fun openTrash(uris: List<Uri>): Boolean {
+        val app = getApplication<Application>()
+        return try {
+            pendingUris = uris.map { it.toString() }
+            pendingTrash = true
+            pendingUntrash = false
+            pending = MediaStore.createTrashRequest(app.contentResolver, uris, true)
+            _ui.value = _ui.value.copy(pendingSenderToken = _ui.value.pendingSenderToken + 1)
+            true
+        } catch (_: Throwable) {
+            pending = null
+            pendingUris = emptyList()
+            pendingTrash = false
+            false
+        }
+    }
+
+    fun stageUntrash(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val app = getApplication<Application>()
+        pendingUris = uris.map { it.toString() }
+        pendingTrash = false
+        pendingUntrash = true
+        try {
+            pending = MediaStore.createTrashRequest(app.contentResolver, uris, false)
+            _ui.value = _ui.value.copy(pendingSenderToken = _ui.value.pendingSenderToken + 1)
+        } catch (_: Throwable) {
+            pending = null
+            pendingUris = emptyList()
+            pendingUntrash = false
+            _ui.value = _ui.value.copy(message = "这些项目不能移出回收站。未更改任何文件。")
+        }
+    }
+
+    fun stageDelete(uris: List<Uri>) {
+        openDelete(uris, null)
+    }
+
+    private fun openDelete(uris: List<Uri>, note: String?) {
+        if (uris.isEmpty()) return
+        val app = getApplication<Application>()
+        pendingUris = uris.map { it.toString() }
+        pendingTrash = false
+        pendingUntrash = false
+        try {
+            pending = MediaStore.createDeleteRequest(app.contentResolver, uris)
+            _ui.value = _ui.value.copy(
+                pendingSenderToken = _ui.value.pendingSenderToken + 1,
+                message = note,
+            )
+            return
+        } catch (_: Throwable) {
+            pending = null
+        }
+        val gone = deleteNow(uris)
+        if (pending != null) {
+            if (gone.isNotEmpty()) {
+                _ui.value = _ui.value.copy(
+                    files = _ui.value.files.filterNot { it.uri in gone },
+                    message = note ?: "有的文件需要系统再确认一次。",
+                )
+            }
+            return
+        }
+        pendingUris = emptyList()
+        if (gone.isEmpty()) {
+            _ui.value = _ui.value.copy(message = note ?: "系统拒绝了删除请求。未更改任何文件。")
+            return
+        }
+        _ui.value = _ui.value.copy(
+            files = _ui.value.files.filterNot { it.uri in gone },
+            suggestions = _ui.value.suggestions.filterNot { it.fileUri != null && it.fileUri in gone },
+            message = "系统不能把这些文件放进回收站，已直接删除 ${gone.size} 个。",
+        )
+    }
+
+    private fun deleteNow(uris: List<Uri>): Set<String> {
+        val app = getApplication<Application>()
+        val byUri = _ui.value.files.associateBy { it.uri }
+        val gone = mutableSetOf<String>()
+        for (uri in uris) {
+            val raw = uri.toString()
+            val item = byUri[raw]
+            var removed = false
+            if (Access.mesGranted() && item != null) {
+                val rel = item.relativePath.trim().trim('/')
+                val file = File(Environment.getExternalStorageDirectory(), if (rel.isEmpty()) item.name else "$rel/${item.name}")
+                if (file.isFile && file.delete()) removed = true
+            }
+            if (!removed) {
+                try {
+                    if (app.contentResolver.delete(uri, null, null) > 0) removed = true
+                } catch (e: RecoverableSecurityException) {
+                    if (pending == null) {
+                        pending = e.userAction.actionIntent
+                        pendingUris = listOf(raw)
+                        _ui.value = _ui.value.copy(pendingSenderToken = _ui.value.pendingSenderToken + 1)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            if (removed) gone += raw
+        }
+        return gone
+    }
+
+    fun emptyTrash() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val uris = trashUris()
+            withContext(Dispatchers.Main) {
+                if (uris.isEmpty()) {
+                    val removed = deleteTrashFiles()
+                    _ui.value = _ui.value.copy(
+                        files = if (removed > 0) _ui.value.files.filterNot { it.bucket == "trash" } else _ui.value.files,
+                        message = if (removed > 0) "已清掉回收站里 $removed 个能直接删除的文件。" else "没有读到可清空的回收站文件。",
+                    )
+                } else {
+                    stageDelete(uris)
+                    if (pending == null && Access.mesGranted()) {
+                        val removed = deleteTrashFiles()
+                        _ui.value = _ui.value.copy(
+                            files = _ui.value.files.filterNot { it.bucket == "trash" },
+                            message = if (removed > 0) "系统窗口没打开，已直接清掉 Android/.Trash 里 $removed 个文件。" else "系统拒绝了删除请求。未更改任何文件。",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun trashUris(): List<Uri> {
+        val app = getApplication<Application>()
+        val out = LinkedHashSet<String>()
+        _ui.value.files.filter { it.bucket == "trash" }.forEach { out += it.uri }
+        val rel = MediaStore.Files.FileColumns.RELATIVE_PATH
+        val base = MediaStore.Files.getContentUri("external")
+        val trashed = if (android.os.Build.VERSION.SDK_INT >= 30) " OR ${MediaStore.MediaColumns.IS_TRASHED}=1" else ""
+        val sel = "($rel LIKE '%.Trash/%' OR $rel LIKE '%.trash/%'$trashed)"
+        try {
+            app.contentResolver.query(base, arrayOf(MediaStore.Files.FileColumns._ID), sel, null, null)?.use { c ->
+                val id = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                while (c.moveToNext() && out.size < 400) {
+                    out += Uri.withAppendedPath(base, c.getLong(id).toString()).toString()
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return out.map { Uri.parse(it) }
+    }
+
+    private fun deleteTrashFiles(): Int {
+        if (!Access.mesGranted()) return 0
+        val root = File("/storage/emulated/0/Android/.Trash")
+        if (!root.isDirectory) return 0
+        var n = 0
+        root.walkTopDown().forEach { file ->
+            if (file.isFile && file.delete()) n++
+        }
+        return n
+    }
+
+    fun shellPackage(action: String, pkg: String) {
+        val self = getApplication<Application>().packageName
+        if (pkg == self) {
+            _ui.value = _ui.value.copy(message = "不能对本应用做这个操作。")
+            return
+        }
+        if (_ui.value.shizuku != ShizukuKind.CONNECTED) {
+            _ui.value = _ui.value.copy(message = "需要已连接的 Shizuku。没有连接时不会执行。")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = Privilege(getApplication()).packageCommand(action, pkg)?.trim().orEmpty()
+            val failed = text.startsWith("ERR") || text.contains("Exception") || text.contains("Security") || text.contains("Error") || text.contains("Unknown")
+            val success = !failed && when (action) {
+                "disable", "enable", "clear" -> text.contains("Success", true) || text.contains("new state", true)
+                else -> true
+            }
+            val message = if (!success) {
+                "没有执行。${text.ifBlank { "没有返回结果" }.take(80)}"
+            } else when (action) {
+                "disable" -> "已停用。可以再启用。"
+                "enable" -> "已启用。"
+                "force-stop" -> "已强行停止。"
+                "clear" -> "已清除该应用数据。账号需要重新登录。"
+                "restrict" -> "已限制后台。没有卸载，也没有删数据。"
+                "unrestrict" -> "已把后台分组改回活跃。"
+                else -> "已完成。"
+            }
+            withContext(Dispatchers.Main) {
+                val apps = if (success && action == "disable" || success && action == "enable") {
+                    _ui.value.apps.map { if (it.packageName == pkg) it.copy(enabled = action == "enable") else it }
+                } else {
+                    _ui.value.apps
+                }
+                _ui.value = _ui.value.copy(apps = apps, message = message)
+                log(message)
+            }
+        }
+    }
+
+    fun runtimePerm(action: String, pkg: String, permission: String) {
+        if (permission !in RuntimePerms.NAMES) {
+            _ui.value = _ui.value.copy(message = "这项权限不在可改范围内。")
+            return
+        }
+        if (_ui.value.shizuku != ShizukuKind.CONNECTED) {
+            _ui.value = _ui.value.copy(message = "需要已连接的 Shizuku。没有连接时不会改权限。")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = Privilege(getApplication()).runtimePerm(action, pkg, permission)?.trim().orEmpty()
+            val success = !text.startsWith("ERR") &&
+                !text.contains("Exception") &&
+                !text.contains("Security") &&
+                !text.contains("Error") &&
+                !text.contains("not a changeable") &&
+                !text.contains("has not requested")
+            val granted = action == "grant"
+            val message = if (!success) {
+                "没有改成。${text.ifBlank { "系统拒绝了这项权限" }.take(80)}"
+            } else if (granted) {
+                "已授予。重新打开那个应用后才会生效。"
+            } else {
+                "已收回。重新打开那个应用后才会生效。"
+            }
+            withContext(Dispatchers.Main) {
+                val apps = if (!success) {
+                    _ui.value.apps
+                } else {
+                    _ui.value.apps.map { app ->
+                        if (app.packageName != pkg) app
+                        else {
+                            val perms = app.permissions.map { if (it.name == permission) it.copy(granted = granted) else it }
+                            app.copy(
+                                permissions = perms,
+                                grantedSensitive = perms.count { it.sensitive && it.granted },
+                                declaredNotGrantedSensitive = perms.count { it.sensitive && !it.granted },
+                            )
+                        }
+                    }
+                }
+                _ui.value = _ui.value.copy(apps = apps, message = message)
+                log(message)
+            }
+        }
+    }
+
+    fun clearAppCache(pkg: String) {
+        val self = getApplication<Application>().packageName
+        if (pkg == self || _ui.value.shizuku != ShizukuKind.CONNECTED) {
+            _ui.value = _ui.value.copy(message = "需要已连接的 Shizuku，并且不能清本应用。")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = Privilege(getApplication()).clearAppCache(pkg)?.trim().orEmpty()
+            val message = when {
+                text.startsWith("cleared") -> "已清掉缓存目录里的 ${text.substringAfter(" ").ifBlank { "0" }} 项。账号和文件还在。请再扫描核对。"
+                text.contains("not root") -> "当前 Shizuku 不是 root，进不了这个应用的私有缓存。可以改用「修剪全部应用缓存」。"
+                else -> "没有清掉缓存。${text.ifBlank { "没有返回结果" }.take(80)}"
+            }
+            withContext(Dispatchers.Main) {
+                _ui.value = _ui.value.copy(message = message)
+                log(message)
+            }
+        }
+    }
+
+    fun trimSystemCache() {
+        if (_ui.value.shizuku != ShizukuKind.CONNECTED) {
+            _ui.value = _ui.value.copy(message = "没有连接 Shizuku，不能修剪其他应用的缓存。")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = Privilege(getApplication()).trimCaches()
+            val message = when {
+                text == null -> "没连上 Shizuku，没有修剪缓存。"
+                text.contains("ERR", true) || text.contains("Exception", true) || text.contains("Security", true) ->
+                    "系统没有修剪缓存。${text.trim().take(80)}"
+                else -> "已请求系统修剪各应用缓存，不会删除账号和文件。请再扫描一次看腾出多少。"
+            }
+            withContext(Dispatchers.Main) {
+                _ui.value = _ui.value.copy(message = message)
+                log(message)
+            }
+        }
+    }
+
+    fun takePending(): PendingIntent? {
+        val value = pending
+        pending = null
+        return value
+    }
+
+    fun onSystemWriteResult(ok: Boolean) {
+        val targeted = pendingUris
+        val wasTrash = pendingTrash
+        val wasUntrash = pendingUntrash
+        pendingUris = emptyList()
+        pendingTrash = false
+        pendingUntrash = false
+        if (targeted.isEmpty()) {
+            _ui.value = _ui.value.copy(message = if (ok) "系统已确认，但没有对应的列表项。" else "系统未确认，未更改任何文件。")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val gone = if (wasUntrash) emptySet() else targeted.filter { !mediaStillThere(it) }.toSet()
+            val acted = if (ok) targeted.toSet() else gone
+            withContext(Dispatchers.Main) {
+                if (acted.isEmpty()) {
+                    _ui.value = _ui.value.copy(message = "系统未确认，未更改任何文件。")
+                    return@withContext
+                }
+                val files = _ui.value.files.mapNotNull { item ->
+                    if (item.uri !in acted) item
+                    else if (wasUntrash) item.copy(bucket = restoredBucket(item))
+                    else if (wasTrash) item.copy(bucket = "trash")
+                    else null
+                }
+                val message = when {
+                    wasUntrash -> "已把 ${acted.size} 个文件移出回收站。"
+                    wasTrash -> "已从原分类移出 ${acted.size} 个文件，放到回收站。"
+                    else -> "已从分类里去掉 ${acted.size} 个已删除的文件。"
+                }
+                _ui.value = _ui.value.copy(
+                    files = files,
+                    suggestions = _ui.value.suggestions.filterNot { it.fileUri != null && it.fileUri in acted && !wasTrash && !wasUntrash },
+                    message = message,
+                )
+                log(message)
+            }
+        }
+    }
+
+    private fun restoredBucket(item: com.dearbaoba.phonestorageanalyzer.FileItem): String {
+        return when {
+            item.mime.startsWith("video") -> "video"
+            item.mime.startsWith("audio") -> "audio"
+            item.name.endsWith(".apk", true) -> "apk"
+            item.mime.startsWith("image") || item.mime.isBlank() -> "image"
+            else -> "document"
+        }
+    }
+
+    private fun mediaStillThere(raw: String): Boolean {
+        return try {
+            getApplication<Application>().contentResolver.query(
+                Uri.parse(raw),
+                arrayOf(MediaStore.MediaColumns._ID),
+                null,
+                null,
+                null,
+            )?.use { it.moveToFirst() } ?: false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun requestShizukuPermission() {
+        try {
+            if (Shizuku.isPreV11()) {
+                _ui.value = _ui.value.copy(message = "Shizuku 版本过旧，已保持降级。请更新官方版本后再试。")
+                return
+            }
+            Shizuku.requestPermission(REQ)
+        } catch (_: Throwable) {
+            _ui.value = _ui.value.copy(message = "现在不能向 Shizuku 申请授权。请先在 Shizuku 里启动服务。")
+        }
+    }
+
+    fun ensureResearch(pkg: String, force: Boolean = false) {
+        if (!prefs.researchEnabled) return
+        val app = _ui.value.apps.find { it.packageName == pkg } ?: return
+        val existing = _ui.value.research[pkg]
+        val fresh = existing != null && existing.versionCode == app.versionCode &&
+            System.currentTimeMillis() - existing.checkedAt < 14L * 24 * 60 * 60 * 1000
+        if (!force && fresh) return
+        if (_ui.value.researchBusy == pkg) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _ui.value = _ui.value.copy(researchBusy = pkg)
+            val report = try {
+                ResearchEngine(getApplication()).lookup(app, force)
+            } catch (_: Throwable) {
+                ResearchReport(pkg, app.versionCode, System.currentTimeMillis(), emptyList(), emptyList(), "未找到可信公开披露", "查询中断", false)
+            }
+            if (!prefs.researchEnabled) {
+                _ui.value = _ui.value.copy(researchBusy = null, research = emptyMap())
+                return@launch
+            }
+            _ui.value = _ui.value.copy(researchBusy = null, research = _ui.value.research + (pkg to report))
+        }
+    }
+
+    fun ensureAppOps(pkg: String) {
+        if (Access.shizuku(getApplication(), prefs.shizukuWasConnected) != ShizukuKind.CONNECTED) {
+            _ui.value = _ui.value.copy(appOps = null)
+            return
+        }
+        val current = _ui.value.appOps
+        if (current != null && current.packageName == pkg && !current.loading) return
+        _ui.value = _ui.value.copy(appOps = AppOpsUi(packageName = pkg, loading = true))
+        viewModelScope.launch(Dispatchers.IO) {
+            val loaded = AppOpsClient(getApplication()).load(pkg)
+            if (Access.shizuku(getApplication(), prefs.shizukuWasConnected) != ShizukuKind.CONNECTED) {
+                _ui.value = _ui.value.copy(appOps = null)
+            } else {
+                _ui.value = _ui.value.copy(appOps = loaded, shellUid = loaded.shellUid)
+            }
+        }
+    }
+
+    fun reloadAppOps(pkg: String) {
+        _ui.value = _ui.value.copy(appOps = null)
+        ensureAppOps(pkg)
+    }
+
+    fun setAppOp(pkg: String, op: String, modeRaw: String, previous: String?) {
+        val ops = _ui.value.appOps
+        if (ops == null || ops.matesIncomplete || ops.failed) {
+            _ui.value = _ui.value.copy(message = ops?.incompleteReason ?: "现在不能修改。")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = AppOpsClient(getApplication()).setAndRead(pkg, op, modeRaw, previous)
+            if (Access.shizuku(getApplication(), prefs.shizukuWasConnected) != ShizukuKind.CONNECTED) {
+                _ui.value = _ui.value.copy(appOps = null, message = "已断开，已回到未连接主态")
+                return@launch
+            }
+            _ui.value = _ui.value.copy(appOps = result, message = result.note)
+            log("尝试修改 $pkg 的 $op")
+        }
+    }
+
+    fun writeExport(uri: Uri) {
+        val snap = _ui.value
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val text = buildExport(snap)
+                app.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
+                    ?: error("no stream")
+                withContext(Dispatchers.Main) {
+                    _ui.value = _ui.value.copy(message = "已导出到你选择的位置。文件只含本次扫描摘要，没有上传。")
+                }
+                log("导出了本地扫描摘要")
+            } catch (_: Throwable) {
+                withContext(Dispatchers.Main) {
+                    _ui.value = _ui.value.copy(message = "没能写入导出文件。扫描结果还在。")
+                }
+            }
+        }
+    }
+
+    fun hashDuplicates() {
+        val files = _ui.value.files
+        if (files.isEmpty()) {
+            _ui.value = _ui.value.copy(message = "还没有可核对的文件。先扫描，并且只对已经能读到的文件做哈希。")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val candidates = files
+                .filter { it.bucket != "trash" && it.bytes in 1..200L * 1024 * 1024 }
+                .groupBy { it.bytes }
+                .filter { it.value.size > 1 }
+                .values
+                .flatten()
+                .take(80)
+            val groups = HashMap<String, MutableList<String>>()
+            for (file in candidates) {
+                val hash = sha256(app, Uri.parse(file.uri)) ?: continue
+                groups.getOrPut(hash) { mutableListOf() }.add(file.uri)
+            }
+            val notes = HashMap<String, String>()
+            var index = 1
+            groups.filterValues { it.size > 1 }.forEach { (hash, uris) ->
+                val label = "重复组 $index · ${uris.size} 个 · ${hash.take(8)} · 低置信度，不自动删除"
+                uris.forEach { notes[it] = label }
+                index++
+            }
+            val updated = _ui.value.files.map { item ->
+                val note = notes[item.uri]
+                if (note != null) item.copy(note = note) else item.copy(note = "")
+            }
+            withContext(Dispatchers.Main) {
+                _ui.value = _ui.value.copy(
+                    files = updated,
+                    message = if (notes.isEmpty()) "大小相同的文件里没有相同哈希。没有删除任何文件。" else "标出 ${notes.size} 个哈希相同的文件，已按重复组分开。没有删除。",
+                )
+            }
+        }
+    }
+
+    private fun invalidateDirs(apps: List<AppRow>): List<AppRow> {
+        return apps.map { app ->
+            app.copy(
+                directories = app.directories.map { dir ->
+                    if (dir.viaShizuku && dir.state == DirState.SCANNED) {
+                        dir.copy(
+                            state = DirState.SHIZUKU_DEAD,
+                            bytes = null,
+                            overlapNote = null,
+                            reason = "曾经扫到，现已断开。旧大小作废。",
+                        )
+                    } else {
+                        dir
+                    }
+                },
+            )
+        }
+    }
+
+    private fun log(line: String) {
+        val stamp = formatWhen(System.currentTimeMillis())
+        prefs.actionLog = prefs.actionLog + "$stamp $line"
+        _ui.value = _ui.value.copy(actionLog = prefs.actionLog)
+    }
+
+    private fun buildExport(snap: Snapshot): String = buildString {
+        appendLine("存储分析本地导出")
+        appendLine("时间 ${formatWhen(snap.scannedAt)}")
+        appendLine(Copy.NOT_FULL_SCAN)
+        appendLine("Shizuku ${snap.shizuku}")
+        snap.volumes.forEach { appendLine("卷 ${it.label} 总 ${it.total} 可用 ${it.free}") }
+        snap.categories.forEach { appendLine("分类 ${it.label} ${it.bytes ?: "无"} ${it.note}") }
+        appendLine("应用 ${snap.apps.size}")
+        snap.apps.take(80).forEach { appendLine("${it.label}\t${it.packageName}\t${it.displayBytes()}") }
+        appendLine("以上不是整机清单。")
+    }
+
+    private fun sha256(app: Application, uri: Uri): String? {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            app.contentResolver.openInputStream(uri)?.use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            } ?: return null
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    override fun onCleared() {
+        try {
+            Shizuku.removeRequestPermissionResultListener(permListener)
+            Shizuku.removeBinderDeadListener(deadListener)
+            Shizuku.removeBinderReceivedListener(receivedListener)
+        } catch (_: Throwable) {
+        }
+        super.onCleared()
+    }
+
+    private fun initial(): Snapshot {
+        return Snapshot(
+            researchEnabled = prefs.researchEnabled,
+            themeMode = prefs.themeMode,
+            onboardingDone = prefs.onboardingDone,
+            visibilityIncomplete = !BuildConfig.FULL_VIS,
+            actionLog = prefs.actionLog,
+        )
+    }
+
+    companion object {
+        private const val REQ = 2601
+    }
+}
