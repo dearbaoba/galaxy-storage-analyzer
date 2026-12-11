@@ -77,62 +77,34 @@ fun AppsScreen(state: Snapshot, initialBoard: String?, onOpen: (String) -> Unit,
         }
     Column(Modifier.fillMaxSize()) {
         TopAppBar(title = { Text("应用") })
-        Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (state.visibilityIncomplete) {
-                SectionCard {
-                    Text(Copy.LIST_MAYBE_INCOMPLETE, fontWeight = FontWeight.SemiBold)
-                    Muted("没有声明查询全部软件包。下面不是全部应用。可见合计和已授予数量只覆盖看得到的应用。")
-                    Muted(Copy.NOT_RISK)
-                }
-            }
-            if (!state.usageGranted && state.scanned) {
-                Muted("未开使用情况访问，大小是安装包估计，不含数据与缓存。")
-            }
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                label = { Text("搜索应用名或包名") },
-            )
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChip(selected = board == "apps", onClick = { board = "apps" }, label = { Text("应用") })
-                FilterChip(selected = board == "idle", onClick = { board = "idle" }, label = { Text("未使用") })
-                FilterChip(selected = board == "cache", onClick = { board = "cache" }, label = { Text("缓存") })
-            }
-            if (board == "apps") {
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChip(selected = users, onClick = { users = true }, label = { Text("用户应用") })
-                FilterChip(selected = !users, onClick = { users = false }, label = { Text("系统应用") })
-                FilterChip(selected = bySize, onClick = { bySize = true }, label = { Text("按大小") })
-                FilterChip(selected = !bySize, onClick = { bySize = false }, label = { Text("按名称") })
-            }
-            }
+        val header: @Composable () -> Unit = {
+            AppBoards(state, query, { query = it }, board, { board = it }, users, { users = it }, bySize, { bySize = it })
         }
         if (!state.scanned) {
-            MutedText("先在总览里扫描。这里不会编一份应用清单。")
+            LazyColumn(
+                Modifier.fillMaxSize().padding(horizontal = 20.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 12.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item { header() }
+                item { Muted("先在总览里扫描。这里不会编一份应用清单。") }
+            }
             return
         }
         if (board == "idle") {
-            IdleBoard(state, shown, onOpen)
+            IdleBoard(state, shown, onOpen, header)
             return
         }
         if (board == "cache") {
-            CacheBoard(state, shown, onTrimCache)
+            CacheBoard(state, shown, onTrimCache, header)
             return
         }
         LazyColumn(
             Modifier.fillMaxSize().padding(horizontal = 20.dp),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 8.dp, bottom = 24.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 12.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            item { header() }
             item {
                 val bytes = shown.sumOf { it.totalBytes ?: it.estimateApkBytes ?: 0L }
                 val prefix = if (state.usageGranted) "" else "约 "
@@ -146,6 +118,53 @@ fun AppsScreen(state: Snapshot, initialBoard: String?, onOpen: (String) -> Unit,
             if (shown.isEmpty()) item { Text("没有匹配的应用") }
             items(shown, key = { it.packageName }) { app ->
                 AppListRow(app) { onOpen(app.packageName) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppBoards(
+    state: Snapshot,
+    query: String,
+    onQuery: (String) -> Unit,
+    board: String,
+    onBoard: (String) -> Unit,
+    users: Boolean,
+    onUsers: (Boolean) -> Unit,
+    bySize: Boolean,
+    onBySize: (Boolean) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (state.visibilityIncomplete) {
+            SectionCard {
+                Text(Copy.LIST_MAYBE_INCOMPLETE, fontWeight = FontWeight.SemiBold)
+                Muted("没有声明查询全部软件包。下面不是全部应用。可见合计和已授予数量只覆盖看得到的应用。")
+                Muted(Copy.NOT_RISK)
+            }
+        }
+        if (!state.usageGranted && state.scanned) {
+            Muted("未开使用情况访问，大小是安装包估计，不含数据与缓存。")
+        }
+        OutlinedTextField(
+            value = query,
+            onValueChange = onQuery,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+            label = { Text("搜索应用名或包名") },
+        )
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = board == "apps", onClick = { onBoard("apps") }, label = { Text("应用") })
+            FilterChip(selected = board == "idle", onClick = { onBoard("idle") }, label = { Text("未使用") })
+            FilterChip(selected = board == "cache", onClick = { onBoard("cache") }, label = { Text("缓存") })
+        }
+        if (board == "apps") {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = users, onClick = { onUsers(true) }, label = { Text("用户应用") })
+                FilterChip(selected = !users, onClick = { onUsers(false) }, label = { Text("系统应用") })
+                FilterChip(selected = bySize, onClick = { onBySize(true) }, label = { Text("按大小") })
+                FilterChip(selected = !bySize, onClick = { onBySize(false) }, label = { Text("按名称") })
             }
         }
     }
@@ -208,7 +227,7 @@ fun AppIcon(pkg: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun IdleBoard(state: Snapshot, apps: List<AppRow>, onOpen: (String) -> Unit) {
+private fun IdleBoard(state: Snapshot, apps: List<AppRow>, onOpen: (String) -> Unit, header: @Composable () -> Unit) {
     val context = LocalContext.current
     var picked by remember { mutableStateOf(setOf<String>()) }
     var queue by remember { mutableStateOf(listOf<String>()) }
@@ -230,6 +249,7 @@ private fun IdleBoard(state: Snapshot, apps: List<AppRow>, onOpen: (String) -> U
         contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 8.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        item { header() }
         item {
             if (!state.usageGranted) {
                 Text("需要使用情况访问", fontWeight = FontWeight.SemiBold)
@@ -275,7 +295,7 @@ private fun IdleBoard(state: Snapshot, apps: List<AppRow>, onOpen: (String) -> U
 }
 
 @Composable
-private fun CacheBoard(state: Snapshot, apps: List<AppRow>, onTrimCache: () -> Unit) {
+private fun CacheBoard(state: Snapshot, apps: List<AppRow>, onTrimCache: () -> Unit, header: @Composable () -> Unit) {
     val context = LocalContext.current
     var confirm by remember { mutableStateOf(false) }
     val rows = apps.filter { (it.cacheBytes ?: 0L) > 0L }.sortedByDescending { it.cacheBytes }
@@ -285,6 +305,7 @@ private fun CacheBoard(state: Snapshot, apps: List<AppRow>, onTrimCache: () -> U
         contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 8.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        item { header() }
         item {
             Text(if (rows.isEmpty()) "没有读到缓存" else "可见缓存 ${formatBytes(total)}", fontWeight = FontWeight.SemiBold)
             Muted("缓存含在用户数据里，清掉通常不影响账号。本应用不能直接清其他应用的缓存，打开系统应用信息后由你确认。未授予使用情况访问时，这里不会编缓存数字。")
