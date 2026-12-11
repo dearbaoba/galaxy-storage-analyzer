@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Person
@@ -49,7 +50,7 @@ fun AppRoot(vm: AppViewModel) {
     val back by nav.currentBackStackEntryAsState()
     val route = back?.destination?.route ?: if (state.onboardingDone) "overview" else "onboarding"
     val head = route.substringBefore("?").substringBefore("/")
-    val showBar = head in setOf("overview", "apps", "files", "me")
+    val showBar = head in setOf("overview", "apps", "perms", "files", "me")
     var seenToken by remember { mutableIntStateOf(0) }
     val sender = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         vm.onSystemWriteResult(result.resultCode == android.app.Activity.RESULT_OK)
@@ -78,6 +79,7 @@ fun AppRoot(vm: AppViewModel) {
     val tabs = listOf(
         Tab("overview", "总览"),
         Tab("apps", "应用"),
+        Tab("perms", "权限"),
         Tab("files", "文件"),
         Tab("me", "我的"),
     )
@@ -106,6 +108,7 @@ fun AppRoot(vm: AppViewModel) {
                                     when (tab.route) {
                                         "overview" -> Icons.Outlined.Home
                                         "apps" -> Icons.Outlined.Search
+                                        "perms" -> Icons.Outlined.Lock
                                         "files" -> Icons.Outlined.Info
                                         else -> Icons.Outlined.Person
                                     },
@@ -163,6 +166,9 @@ fun AppRoot(vm: AppViewModel) {
                 FilesScreen(state, vm, entry.arguments?.getString("bucket"))
             }
             composable("files") { FilesScreen(state, vm, "advice") }
+            composable("perms") {
+                PermsScreen(state, vm) { pkg -> nav.navigate("detail/${Uri.encode(pkg)}") }
+            }
             composable("me") { MeScreen(state, vm) { scan() } }
             composable("scan") {
                 ScanScreen(

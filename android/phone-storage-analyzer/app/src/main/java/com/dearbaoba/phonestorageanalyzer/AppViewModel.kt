@@ -439,7 +439,89 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
-                _ui.value = _ui.value.copy(apps = apps, message = message)
+                _ui.value = _ui.value.copy(
+                    apps = apps,
+                    sensitiveGranted = apps.sumOf { it.grantedSensitive },
+                    message = message,
+                )
+                log(message)
+            }
+        }
+    }
+
+    fun runtimePermBatch(action: String, items: List<Pair<String, String>>) {
+        if (action != "grant" && action != "revoke") return
+        if (_ui.value.permBusy) {
+            _ui.value = _ui.value.copy(message = "上一批还在改，请等它结束。")
+            return
+        }
+        val self = getApplication<Application>().packageName
+        val unique = items
+            .distinct()
+            .filter { (pkg, permission) -> pkg != self && pkg.isNotBlank() && permission in RuntimePerms.NAMES }
+        if (unique.isEmpty()) {
+            _ui.value = _ui.value.copy(message = "所选应用在这一组里没有能改的运行时权限。")
+            return
+        }
+        if (_ui.value.shizuku != ShizukuKind.CONNECTED) {
+            _ui.value = _ui.value.copy(message = "需要已连接的 Shizuku。没有连接时不会改权限。")
+            return
+        }
+        _ui.value = _ui.value.copy(permBusy = true, message = "正在通过 Shizuku 修改 ${unique.size} 项权限…")
+        viewModelScope.launch(Dispatchers.IO) {
+            val privilege = Privilege(getApplication())
+            val changed = mutableListOf<Pair<String, String>>()
+            var failed = 0
+            try {
+                for ((pkg, permission) in unique) {
+                    val text = privilege.runtimePerm(action, pkg, permission)?.trim().orEmpty()
+                    val success = text.isNotEmpty() &&
+                        !text.startsWith("ERR") &&
+                        !text.contains("Exception") &&
+                        !text.contains("Security") &&
+                        !text.contains("Error") &&
+                        !text.contains("not a changeable") &&
+                        !text.contains("has not requested")
+                    if (success) changed += pkg to permission else failed++
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                withContext(Dispatchers.Main) { _ui.value = _ui.value.copy(permBusy = false) }
+                throw kotlinx.coroutines.CancellationException()
+            } catch (_: Throwable) {
+                failed += (unique.size - changed.size - failed).coerceAtLeast(0)
+            }
+            val granted = action == "grant"
+            withContext(Dispatchers.Main) {
+                val changedSet = changed.toSet()
+                val apps = if (changedSet.isEmpty()) {
+                    _ui.value.apps
+                } else {
+                    _ui.value.apps.map { app ->
+                        if (changedSet.none { it.first == app.packageName }) app
+                        else {
+                            val perms = app.permissions.map { perm ->
+                                if ((app.packageName to perm.name) in changedSet) perm.copy(granted = granted) else perm
+                            }
+                            app.copy(
+                                permissions = perms,
+                                grantedSensitive = perms.count { it.sensitive && it.granted },
+                                declaredNotGrantedSensitive = perms.count { it.sensitive && !it.granted },
+                            )
+                        }
+                    }
+                }
+                val verb = if (granted) "授予" else "收回"
+                val message = when {
+                    changed.isEmpty() -> "没有改成。系统拒绝了这些权限，不会当成已改。"
+                    failed == 0 -> "已$verb ${changed.size} 项。重新打开那些应用后才会生效。"
+                    else -> "已$verb ${changed.size} 项，没改成 $failed 项。没改成的不会当成已改。"
+                }
+                _ui.value = _ui.value.copy(
+                    apps = apps,
+                    sensitiveGranted = apps.sumOf { it.grantedSensitive },
+                    permBusy = false,
+                    message = message,
+                )
                 log(message)
             }
         }

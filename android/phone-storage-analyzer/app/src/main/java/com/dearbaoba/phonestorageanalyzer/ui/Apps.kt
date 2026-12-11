@@ -49,7 +49,6 @@ import com.dearbaoba.phonestorageanalyzer.AppRow
 import com.dearbaoba.phonestorageanalyzer.ShizukuKind
 import com.dearbaoba.phonestorageanalyzer.Copy
 import com.dearbaoba.phonestorageanalyzer.Intents
-import com.dearbaoba.phonestorageanalyzer.Necessity
 import com.dearbaoba.phonestorageanalyzer.Tone
 import com.dearbaoba.phonestorageanalyzer.Snapshot
 import com.dearbaoba.phonestorageanalyzer.displayBytes
@@ -103,7 +102,6 @@ fun AppsScreen(state: Snapshot, initialBoard: String?, onOpen: (String) -> Unit,
             ) {
                 FilterChip(selected = board == "apps", onClick = { board = "apps" }, label = { Text("应用") })
                 FilterChip(selected = board == "idle", onClick = { board = "idle" }, label = { Text("未使用") })
-                FilterChip(selected = board == "perm", onClick = { board = "perm" }, label = { Text("权限") })
                 FilterChip(selected = board == "cache", onClick = { board = "cache" }, label = { Text("缓存") })
             }
             if (board == "apps") {
@@ -124,10 +122,6 @@ fun AppsScreen(state: Snapshot, initialBoard: String?, onOpen: (String) -> Unit,
         }
         if (board == "idle") {
             IdleBoard(state, shown, onOpen)
-            return
-        }
-        if (board == "perm") {
-            PermissionBoard(shown, onOpen)
             return
         }
         if (board == "cache") {
@@ -274,80 +268,6 @@ private fun IdleBoard(state: Snapshot, apps: List<AppRow>, onOpen: (String) -> U
                             TextButton(onClick = { queue = listOf(app.packageName) }) { Text("卸载") }
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PermissionBoard(apps: List<AppRow>, onOpen: (String) -> Unit) {
-    val context = LocalContext.current
-    val granted = apps.map { app -> app to app.permissions.filter { it.granted } }.filter { it.second.isNotEmpty() }
-    val order = listOf("位置", "相机", "麦克风", "通讯录", "电话与通话记录", "短信", "媒体与文件", "通知", "附近设备", "本地网络", "日历", "账号", "身体传感器", "身体活动")
-    val present = granted.flatMap { it.second.map { perm -> perm.group } }.distinct()
-    val groups = present.sortedWith(compareBy({ name -> order.indexOf(name).let { if (it < 0) 100 else it } }, { it }))
-    var group by remember(groups.joinToString()) { mutableStateOf(groups.firstOrNull() ?: "") }
-    var onlyExtra by remember { mutableStateOf(false) }
-    val rows = granted.mapNotNull { (app, perms) ->
-        val inGroup = perms.filter { it.group == group }
-        if (inGroup.isEmpty()) null else app to inGroup
-    }.map { (app, perms) ->
-        val extras = perms.mapNotNull { perm ->
-            Necessity.note(app.packageName, app.label, app.isSystem, app.appCategory, perm.name, perm.group)?.let { perm.label to it }
-        }
-        Triple(app, perms, extras)
-    }.filter { !onlyExtra || it.third.isNotEmpty() }
-        .sortedByDescending { it.third.size }
-    LazyColumn(
-        Modifier.fillMaxSize().padding(horizontal = 20.dp),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 8.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        item {
-            Muted("按分组查看。卡片里只列出当前这一组已授予的权限。标成可能非必要的，是对照应用类型后觉得用不上的，不是风险分。")
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                groups.forEach { name ->
-                    val count = granted.count { pair -> pair.second.any { it.group == name } }
-                    FilterChip(selected = group == name, onClick = { group = name }, label = { Text("$name $count") })
-                }
-            }
-            FilterChip(selected = onlyExtra, onClick = { onlyExtra = !onlyExtra }, label = { Text("只看可能非必要") })
-            if (group.isNotBlank()) {
-                val extraCount = rows.count { it.third.isNotEmpty() }
-                Text(
-                    "$group · ${rows.size} 个应用" + if (extraCount > 0) " · 可能非必要 $extraCount" else "",
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (extraCount > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                )
-            }
-        }
-        if (rows.isEmpty()) item { Text("这一组里没有已授予的敏感权限。") }
-        items(rows, key = { it.first.packageName + group }) { (app, perms, extras) ->
-            Surface(
-                onClick = { onOpen(app.packageName) },
-                shape = RoundedCornerShape(16.dp),
-                color = if (extras.isEmpty()) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.errorContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        AppIcon(app.packageName, Modifier.size(40.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(app.label, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            val extraLabels = extras.map { it.first }.distinct()
-                            val rest = perms.map { it.label }.distinct().filter { it !in extraLabels }
-                            if (extraLabels.isNotEmpty()) {
-                                Text("可能非必要", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
-                                Text(extraLabels.joinToString(" · "), color = MaterialTheme.colorScheme.error)
-                            }
-                            if (rest.isNotEmpty()) Muted(rest.joinToString(" · "))
-                        }
-                    }
-                    if (extras.isNotEmpty()) {
-                        Text(extras.map { it.second }.distinct().first(), color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodySmall)
-                    }
-                    TextButton(onClick = { Intents.openAppPermissions(context, app.packageName) }) { Text("系统权限") }
                 }
             }
         }

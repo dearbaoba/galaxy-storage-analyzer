@@ -158,6 +158,7 @@ data class Snapshot(
     val researchBusy: String? = null,
     val appOps: AppOpsUi? = null,
     val shellUid: Int? = null,
+    val permBusy: Boolean = false,
     val actionLog: List<String> = emptyList(),
 )
 
