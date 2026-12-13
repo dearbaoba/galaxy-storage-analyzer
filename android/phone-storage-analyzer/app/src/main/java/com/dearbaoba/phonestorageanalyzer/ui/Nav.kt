@@ -70,6 +70,12 @@ fun AppRoot(vm: AppViewModel) {
         snack.showSnackbar(message)
         vm.consumeMessage()
     }
+    LaunchedEffect(state.onboardingDone) {
+        if (!state.onboardingDone) return@LaunchedEffect
+        if (vm.scanOnOpen()) {
+            nav.navigate("scan") { launchSingleTop = true }
+        }
+    }
     val lifecycle = LocalLifecycleOwner.current
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {

@@ -133,6 +133,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (left) startScan()
     }
 
+    private var openedScan = false
+
+    fun scanOnOpen(): Boolean {
+        if (openedScan || _ui.value.running) {
+            openedScan = true
+            return false
+        }
+        openedScan = true
+        startScan()
+        return true
+    }
+
     fun startScan() {
         job?.cancel()
         job = viewModelScope.launch {
