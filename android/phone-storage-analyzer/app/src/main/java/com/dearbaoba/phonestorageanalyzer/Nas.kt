@@ -13,8 +13,6 @@ import jcifs.config.PropertyConfiguration
 import jcifs.context.BaseContext
 import jcifs.smb.NtlmPasswordAuthenticator
 import jcifs.smb.SmbFile
-import java.net.URLEncoder
-import java.util.Properties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -28,7 +26,7 @@ import java.io.File
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.TimeUnit
+import java.util.Properties
 import kotlin.coroutines.resume
 
 data class NasHost(val name: String, val host: String)
@@ -83,12 +81,14 @@ class NasSecrets(context: Context) {
 
 class NasSession {
     private var context: CIFSContext? = null
-    private var host: String = ""
+    private var root: SmbFile? = null
+    private val nodes = HashMap<String, SmbFile>()
 
     fun close() {
+        nodes.clear()
+        root = null
         try { context?.close() } catch (_: Throwable) {}
         context = null
-        host = ""
     }
 
     fun connect(address: String, cred: NasCred): List<String> {
@@ -97,7 +97,7 @@ class NasSession {
         props.setProperty("jcifs.smb.client.minVersion", "SMB202")
         props.setProperty("jcifs.smb.client.maxVersion", "SMB311")
         props.setProperty("jcifs.smb.client.enableSMB2", "true")
-        props.setProperty("jcifs.smb.client.dfs.disabled", "true")
+        props.setProperty("jcifs.smb.client.dfs.disabled", "false")
         props.setProperty("jcifs.smb.client.responseTimeout", "12000")
         props.setProperty("jcifs.smb.client.connTimeout", "8000")
         val base = BaseContext(PropertyConfiguration(props))
@@ -107,47 +107,52 @@ class NasSession {
             NtlmPasswordAuthenticator(cred.domain.ifBlank { null }, cred.user, cred.password)
         }
         context = base.withCredentials(auth)
-        host = address
-        val root = SmbFile(url(address, null, "", true), context)
-        return root.listFiles().orEmpty().mapNotNull { file ->
-            val name = file.name.trim().trimEnd('/')
-            if (name.isBlank() || name.equals("IPC$", true)) null else name
+        val baseFile = SmbFile("smb://$address/", context)
+        root = baseFile
+        return baseFile.listFiles().orEmpty().mapNotNull { file ->
+            val name = clean(file.name)
+            if (name.isBlank() || name.equals("IPC$", true)) null else {
+                nodes[key(name, "")] = file
+                name
+            }
         }.distinct().sorted()
     }
 
     fun list(share: String, path: String): List<NasEntry> {
-        val dir = SmbFile(url(host, share, path, true), context)
+        val dir = nodes[key(share, path)] ?: if (path.isEmpty()) rememberShare(share) else error("请从上一级重新进去")
         return dir.listFiles().orEmpty().mapNotNull { file ->
-            val name = file.name.trim().trimEnd('/')
+            val name = clean(file.name)
             if (name.isBlank() || name == "." || name == "..") return@mapNotNull null
             val child = if (path.isEmpty()) name else "$path/$name"
-            val directory = try { file.isDirectory } catch (_: Throwable) { false }
+            nodes[key(share, child)] = file
+            val directory = try {
+                file.isDirectory
+            } catch (_: Throwable) {
+                file.name.endsWith("/")
+            }
             val size = if (directory) 0L else try { file.length() } catch (_: Throwable) { 0L }
             NasEntry(name, directory, size, child)
         }.sortedWith(compareBy<NasEntry> { !it.directory }.thenBy { it.name.lowercase() })
     }
 
     fun copy(share: String, path: String, dest: File) {
-        val remote = SmbFile(url(host, share, path, false), context)
+        val remote = nodes[key(share, path)] ?: error("请从列表里重新打开这个文件")
         dest.parentFile?.mkdirs()
         remote.inputStream.use { input ->
             dest.outputStream().use { output -> input.copyTo(output) }
         }
     }
 
-    private fun url(address: String, share: String?, path: String, directory: Boolean): String {
-        val builder = StringBuilder("smb://").append(address)
-        if (share != null) {
-            builder.append('/').append(encode(share))
-            path.split('/').filter { it.isNotEmpty() }.forEach { builder.append('/').append(encode(it)) }
-            if (directory) builder.append('/')
-        } else {
-            builder.append('/')
-        }
-        return builder.toString()
+    private fun rememberShare(share: String): SmbFile {
+        val base = root ?: error("没有连上")
+        val file = SmbFile(base, if (share.endsWith("/")) share else "$share/")
+        nodes[key(share, "")] = file
+        return file
     }
 
-    private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
+    private fun key(share: String, path: String) = "$share\u0000$path"
+
+    private fun clean(name: String) = name.trim().trimEnd('/', '\\')
 }
 
 object NasFinder {

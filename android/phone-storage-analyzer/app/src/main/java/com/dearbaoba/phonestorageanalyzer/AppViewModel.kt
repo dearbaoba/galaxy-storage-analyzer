@@ -283,17 +283,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun browse(share: String, path: String) {
-        if (share.isEmpty() || share.length > 80 || path.length > 1000 || path.split('/', '\\').any { it == ".." }) {
+        if (share.isEmpty() || share.length > 200 || path.length > 4000 || path.split('/', '\\').any { it == ".." }) {
             _nas.value = _nas.value.copy(note = "路径不对。")
             return
         }
-        _nas.value = _nas.value.copy(listing = true, share = share, path = path)
+        val previous = _nas.value
+        val label = path.substringAfterLast('/').ifBlank { share }
+        _nas.value = previous.copy(listing = true, note = null)
         viewModelScope.launch(nasDispatcher) {
             val entries = try {
                 nasSession.list(share, path)
             } catch (t: Throwable) {
                 withContext(Dispatchers.Main) {
-                    _nas.value = _nas.value.copy(listing = false, note = nasError(t))
+                    _nas.value = previous.copy(listing = false, note = "进不了「$label」。${nasError(t)}")
                 }
                 return@launch
             }
@@ -304,12 +306,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun nasError(t: Throwable): String {
-        val raw = t.message?.replace('\n', ' ')?.take(80).orEmpty()
+        val raw = t.message?.replace('\n', ' ').orEmpty()
         return when {
-            raw.contains("STATUS_LOGON_FAILURE", true) || raw.contains("LOGON", true) -> "登录被拒绝。检查用户名和密码。"
-            raw.contains("ACCESS_DENIED", true) || raw.contains("STATUS_ACCESS", true) -> "这个共享没有权限。"
+            raw.contains("STATUS_LOGON_FAILURE", true) || raw.contains("LOGON_FAILURE", true) -> "登录被拒绝。检查用户名和密码。"
+            raw.contains("ACCESS_DENIED", true) || raw.contains("STATUS_ACCESS_DENIED", true) -> "没有权限。"
             raw.contains("STATUS_BAD_NETWORK_NAME", true) -> "没有这个共享名。"
-            else -> "没有连上。需要同一局域网，并且 NAS 开了 SMB2 或 SMB3。${raw.take(40)}"
+            raw.contains("cannot find the file", true) || raw.contains("OBJECT_NAME_NOT_FOUND", true) || raw.contains("NO_SUCH_FILE", true) || raw.contains("PATH_NOT_FOUND", true) -> "服务器上没有这个路径。"
+            else -> "没有打开。"
         }
     }
 
