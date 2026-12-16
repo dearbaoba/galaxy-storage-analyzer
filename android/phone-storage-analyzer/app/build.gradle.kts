@@ -12,8 +12,8 @@ android {
         applicationId = "com.dearbaoba.phonestorageanalyzer"
         minSdk = 31
         targetSdk = 35
-        versionCode = 118
-        versionName = "1.0.18"
+        versionCode = 119
+        versionName = "1.0.19"
         vectorDrawables { useSupportLibrary = true }
     }
 
@@ -21,8 +21,8 @@ android {
     productFlavors {
         create("fullvis") {
             dimension = "visibility"
-            versionCode = 118
-            versionName = "1.0.18"
+            versionCode = 119
+            versionName = "1.0.19"
             buildConfigField("boolean", "FULL_VIS", "true")
         }
         create("limitedvis") {
@@ -65,7 +65,7 @@ android {
 
     packaging {
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/{AL2.0,LGPL2.1,DEPENDENCIES,LICENSE,NOTICE}"
         }
     }
 }
@@ -84,5 +84,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("eu.agno3.jcifs:jcifs-ng:2.1.10")
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

@@ -19,6 +19,8 @@ import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.Executors
+import kotlinx.coroutines.asCoroutineDispatcher
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = Prefs(app)
@@ -143,6 +145,172 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         openedScan = true
         startScan()
         return true
+    }
+
+    private val nasSession = NasSession()
+    private val nasSecrets = NasSecrets(app)
+    private val nasDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val _nas = MutableStateFlow(NasUi())
+    val nasUi: StateFlow<NasUi> = _nas.asStateFlow()
+    private var nasJob: Job? = null
+
+    fun discoverNas() {
+        if (_nas.value.connectedHost != null || _nas.value.scanning) return
+        nasJob?.cancel()
+        _nas.value = _nas.value.copy(scanning = true, note = "正在查找本局域网的 SMB 服务。")
+        nasJob = viewModelScope.launch(Dispatchers.IO) {
+            val hosts = try {
+                NasFinder.find(getApplication())
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            val last = nasSecrets.lastHost()
+            val cred = last?.let { nasSecrets.get(it) }
+            withContext(Dispatchers.Main) {
+                _nas.value = _nas.value.copy(scanning = false, hosts = hosts, note = if (hosts.isEmpty()) "没有自动找到。可以手动填写地址。" else "找到 ${hosts.size} 台开了 445 端口的设备。")
+            }
+            if (cred != null && last != null && _nas.value.connectedHost == null) {
+                connectNas(last, cred.user, cred.password, cred.domain, save = false)
+            }
+        }
+    }
+
+    fun connectNas(host: String, user: String, password: String, domain: String, save: Boolean) {
+        val target = host.trim()
+        if (target.isEmpty() || target.length > 200 || target.any { it.isWhitespace() }) {
+            _nas.value = _nas.value.copy(note = "地址不对。")
+            return
+        }
+        nasJob?.cancel()
+        _nas.value = _nas.value.copy(connecting = true, note = "正在连接 $target")
+        val cred = NasCred(user.trim(), domain.trim(), password)
+        nasJob = viewModelScope.launch(nasDispatcher) {
+            val shares = try {
+                nasSession.connect(target, cred)
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    _nas.value = _nas.value.copy(connecting = false, note = nasError(t))
+                }
+                return@launch
+            }
+            if (save) nasSecrets.save(target, cred)
+            withContext(Dispatchers.Main) {
+                _nas.value = _nas.value.copy(
+                    connecting = false,
+                    scanning = false,
+                    connectedHost = target,
+                    shares = shares,
+                    share = null,
+                    path = "",
+                    entries = emptyList(),
+                    note = if (shares.isEmpty()) "已连接，但没有列出磁盘共享。可以手动填共享名。" else "已连接。这是应用内的 SMB 会话，不是系统磁盘。",
+                )
+            }
+        }
+    }
+
+    fun openNasShare(share: String) {
+        browse(share.trim(), "")
+    }
+
+    fun openNasDir(entry: NasEntry) {
+        if (!entry.directory) return
+        val share = _nas.value.share ?: return
+        browse(share, entry.path)
+    }
+
+    fun upNas() {
+        val state = _nas.value
+        val share = state.share ?: return
+        if (state.path.isEmpty()) {
+            _nas.value = state.copy(share = null, entries = emptyList(), note = null)
+            return
+        }
+        val parent = if ('/' in state.path || '\\' in state.path) {
+            state.path.replace('\\', '/').substringBeforeLast('/')
+        } else {
+            ""
+        }
+        browse(share, parent)
+    }
+
+    fun disconnectNas() {
+        nasJob?.cancel()
+        viewModelScope.launch(nasDispatcher) {
+            nasSession.close()
+            withContext(Dispatchers.Main) {
+                _nas.value = _nas.value.copy(
+                    connecting = false,
+                    connectedHost = null,
+                    shares = emptyList(),
+                    share = null,
+                    path = "",
+                    entries = emptyList(),
+                    listing = false,
+                    note = "已断开。",
+                )
+            }
+        }
+    }
+
+    fun openNasFile(entry: NasEntry) {
+        val state = _nas.value
+        val share = state.share ?: return
+        if (entry.directory) return
+        if (entry.size > 200L * 1024 * 1024) {
+            _nas.value = state.copy(note = "这个文件超过 200MB，没有下载到手机。列表里仍能看到它。")
+            return
+        }
+        _nas.value = state.copy(opening = true, note = "正在读取 ${entry.name}")
+        viewModelScope.launch(nasDispatcher) {
+            val dest = File(getApplication<Application>().cacheDir, "nas/${entry.name}")
+            try {
+                if (dest.exists()) dest.delete()
+                nasSession.copy(share, entry.path, dest)
+                withContext(Dispatchers.Main) {
+                    _nas.value = _nas.value.copy(opening = false, openPath = dest.absolutePath, note = null)
+                }
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    _nas.value = _nas.value.copy(opening = false, note = nasError(t))
+                }
+            }
+        }
+    }
+
+    fun consumeNasOpen() {
+        _nas.value = _nas.value.copy(openPath = null)
+    }
+
+    private fun browse(share: String, path: String) {
+        if (share.isEmpty() || share.length > 80 || path.length > 1000 || path.split('/', '\\').any { it == ".." }) {
+            _nas.value = _nas.value.copy(note = "路径不对。")
+            return
+        }
+        _nas.value = _nas.value.copy(listing = true, share = share, path = path)
+        viewModelScope.launch(nasDispatcher) {
+            val entries = try {
+                nasSession.list(share, path)
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    _nas.value = _nas.value.copy(listing = false, note = nasError(t))
+                }
+                return@launch
+            }
+            withContext(Dispatchers.Main) {
+                _nas.value = _nas.value.copy(listing = false, share = share, path = path, entries = entries, note = null)
+            }
+        }
+    }
+
+    private fun nasError(t: Throwable): String {
+        val raw = t.message?.replace('\n', ' ')?.take(80).orEmpty()
+        return when {
+            raw.contains("STATUS_LOGON_FAILURE", true) || raw.contains("LOGON", true) -> "登录被拒绝。检查用户名和密码。"
+            raw.contains("ACCESS_DENIED", true) || raw.contains("STATUS_ACCESS", true) -> "这个共享没有权限。"
+            raw.contains("STATUS_BAD_NETWORK_NAME", true) -> "没有这个共享名。"
+            else -> "没有连上。需要同一局域网，并且 NAS 开了 SMB2 或 SMB3。${raw.take(40)}"
+        }
     }
 
     fun startScan() {
@@ -890,6 +1058,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             Shizuku.removeBinderReceivedListener(receivedListener)
         } catch (_: Throwable) {
         }
+        nasSession.close()
+        nasDispatcher.close()
         super.onCleared()
     }
 

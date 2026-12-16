@@ -169,9 +169,10 @@ fun AppRoot(vm: AppViewModel) {
                 "files?bucket={bucket}",
                 arguments = listOf(navArgument("bucket") { type = NavType.StringType; defaultValue = "advice" }),
             ) { entry ->
-                FilesScreen(state, vm, entry.arguments?.getString("bucket"))
+                FilesScreen(state, vm, entry.arguments?.getString("bucket")) { nav.navigate("nas") }
             }
-            composable("files") { FilesScreen(state, vm, "advice") }
+            composable("files") { FilesScreen(state, vm, "advice") { nav.navigate("nas") } }
+            composable("nas") { NasScreen(vm) { nav.popBackStack() } }
             composable("perms") {
                 PermsScreen(state, vm) { pkg -> nav.navigate("detail/${Uri.encode(pkg)}") }
             }
