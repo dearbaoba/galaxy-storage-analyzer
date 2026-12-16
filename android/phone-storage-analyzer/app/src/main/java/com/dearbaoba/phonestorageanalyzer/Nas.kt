@@ -52,6 +52,8 @@ data class NasReport(
 
 data class NasDir(val share: String, val path: String, val name: String, val bytes: Long)
 
+data class NasFile(val share: String, val dir: String, val name: String, val bytes: Long)
+
 data class NasCategory(val id: String, val label: String, val bytes: Long, val count: Int)
 
 data class NasOverview(
@@ -61,6 +63,7 @@ data class NasOverview(
     val categories: List<NasCategory>,
     val dirs: List<NasDir>,
     val skipped: List<String>,
+    val listed: List<NasFile> = emptyList(),
 )
 
 private val nasLabels = listOf(
@@ -281,10 +284,6 @@ class NasSession {
                     }
                 }
                 if (seen % 25 == 0) progress(seen, bytes)
-                if (files.size >= 80_000) {
-                    capped = true
-                    break
-                }
             }
         }
         if (!alive()) capped = true
@@ -310,13 +309,13 @@ class NasSession {
         val cats = linkedMapOf("images" to 0L, "videos" to 0L, "audio" to 0L, "docs" to 0L, "archive" to 0L, "apk" to 0L, "other" to 0L)
         val counts = linkedMapOf("images" to 0, "videos" to 0, "audio" to 0, "docs" to 0, "archive" to 0, "apk" to 0, "other" to 0)
         val finished = ArrayList<NasDir>()
+        val found = ArrayList<NasFile>()
         val skipped = ArrayList<String>()
         var files = 0
         var bytes = 0L
-        var capped = false
         var seen = 0
         for (share in shares) {
-            if (!alive() || capped) break
+            if (!alive()) break
             val folderBytes = HashMap<String, Long>()
             val folderNames = HashMap<String, String>()
             folderBytes[""] = 0L
@@ -331,7 +330,7 @@ class NasSession {
             val stack = ArrayDeque<String>()
             stack.add("")
             var rootFailed = false
-            while (stack.isNotEmpty() && alive() && !capped) {
+            while (stack.isNotEmpty() && alive()) {
                 val dir = stack.removeFirst()
                 if (!seenDirs.add(dir)) continue
                 val entries = try {
@@ -350,27 +349,27 @@ class NasSession {
                     } else {
                         files++
                         bytes += entry.size
+                        val parent = entry.path.substringBeforeLast('/', "")
+                        found.add(NasFile(share, parent, entry.name, entry.size))
                         val kind = nasKind(entry.name)
                         cats[kind] = (cats[kind] ?: 0L) + entry.size
                         counts[kind] = (counts[kind] ?: 0) + 1
-                        var parent = entry.path.substringBeforeLast('/', "")
+                        var folder = parent
                         while (true) {
-                            folderBytes[parent] = (folderBytes[parent] ?: 0L) + entry.size
-                            if (parent.isEmpty()) break
-                            parent = parent.substringBeforeLast('/', "")
+                            folderBytes[folder] = (folderBytes[folder] ?: 0L) + entry.size
+                            if (folder.isEmpty()) break
+                            folder = folder.substringBeforeLast('/', "")
                         }
                     }
-                    if (files >= 80_000) capped = true
                     if (seen % 200 == 0) {
-                        progress(overviewOf(finished + currentDirs(share, folderBytes, folderNames), cats, counts, files, bytes, capped, skipped), seen)
+                        progress(overviewOf(finished + currentDirs(share, folderBytes, folderNames), cats, counts, files, bytes, skipped), seen)
                     }
-                    if (capped) break
                 }
             }
             if (rootFailed) skipped.add(share)
             finished.addAll(currentDirs(share, folderBytes, folderNames))
         }
-        val overview = overviewOf(finished, cats, counts, files, bytes, capped, skipped)
+        val overview = overviewOf(finished, cats, counts, files, bytes, skipped, found)
         if (alive()) progress(overview, seen)
         return overview
     }
@@ -385,17 +384,17 @@ class NasSession {
         dirs: List<NasDir>,
         cats: Map<String, Long>,
         counts: Map<String, Int>,
-        files: Int,
+        fileCount: Int,
         bytes: Long,
-        capped: Boolean,
         skipped: List<String>,
+        found: List<NasFile> = emptyList(),
     ): NasOverview {
         val categories = nasLabels.mapNotNull { (id, label) ->
             val size = cats[id] ?: 0L
             val count = counts[id] ?: 0
             if (size <= 0L && count == 0) null else NasCategory(id, label, size, count)
         }
-        return NasOverview(bytes, files, capped, categories, dirs, skipped.distinct())
+        return NasOverview(bytes, fileCount, false, categories, dirs, skipped.distinct(), found)
     }
 
     private fun nasKind(name: String): String {

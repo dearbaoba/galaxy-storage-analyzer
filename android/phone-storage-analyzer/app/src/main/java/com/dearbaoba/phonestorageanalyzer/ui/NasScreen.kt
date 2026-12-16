@@ -93,7 +93,7 @@ fun LazyListScope.nasPage(
         val overview = state.overview
         if (overview != null) {
             Text(formatBytes(overview.bytes), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-            Muted("${overview.files} 个文件" + if (overview.capped) " · 没看完" else "")
+            Muted("${overview.files} 个文件")
         }
         Row {
             TextButton(onClick = { vm.scanNasShares() }, enabled = !state.analyzing && state.shares.isNotEmpty()) {
@@ -163,17 +163,33 @@ fun LazyListScope.nasPage(
         val children = overview.dirs
             .filter { it.share == focus && it.path.isNotEmpty() && parentPath(it.path) == state.focusPath }
             .sortedByDescending { it.bytes }
-        if (children.isEmpty()) {
-            item { Muted("这一层没有子目录。上面的大小来自里面的文件。") }
+        val filesHere = overview.listed
+            .filter { it.share == focus && it.dir == state.focusPath }
+            .sortedByDescending { it.bytes }
+        if (children.isEmpty() && filesHere.isEmpty()) {
+            item { Muted("这一层是空的。") }
         }
         items(children, key = { "dir-${it.share}-${it.path}" }) { dir ->
             NasBar(
                 label = dir.name,
-                note = "点进去看下一级",
+                note = "目录",
                 bytes = dir.bytes,
                 total = total,
                 color = MaterialTheme.colorScheme.tertiary,
                 onClick = { vm.openNasLevel(dir.share, dir.path) },
+            )
+        }
+        if (filesHere.isNotEmpty()) {
+            item { Text("文件", fontWeight = FontWeight.SemiBold) }
+        }
+        items(filesHere, key = { "file-${it.share}-${it.dir}-${it.name}" }) { file ->
+            NasBar(
+                label = file.name,
+                note = "文件",
+                bytes = file.bytes,
+                total = total,
+                color = MaterialTheme.colorScheme.primary,
+                onClick = null,
             )
         }
     }

@@ -289,11 +289,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 analyzing = false,
                 overview = overview,
                 seen = overview.files,
-                note = when {
-                    overview.capped -> "没有看完，最多统计 8 万个文件。下面不是全部。"
-                    overview.skipped.isNotEmpty() -> "有 ${overview.skipped.size} 个共享没读完。其余是只读统计。"
-                    else -> "统计完成。只读，没有改动 NAS。"
-                },
+                note = if (overview.skipped.isNotEmpty()) "有 ${overview.skipped.size} 个共享没读完。其余是只读统计。" else "统计完成。只读，没有改动 NAS。",
             )
         } catch (_: kotlinx.coroutines.CancellationException) {
             if (_nas.value.connectedHost != null) {

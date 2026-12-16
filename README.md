@@ -2,7 +2,7 @@
 
 Android storage analysis, app management, permission review, and file cleanup. The in-app interface is Chinese.
 
-Current version **1.0.22** (versionCode 122). Install packages are on [Releases](https://github.com/dearbaoba/galaxy-storage-analyzer/releases).
+Current version **1.0.23** (versionCode 123). Install packages are on [Releases](https://github.com/dearbaoba/galaxy-storage-analyzer/releases).
 
 ## What it does
 
