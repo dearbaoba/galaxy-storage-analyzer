@@ -12,7 +12,6 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Person
-import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -51,7 +50,7 @@ fun AppRoot(vm: AppViewModel) {
     val back by nav.currentBackStackEntryAsState()
     val route = back?.destination?.route ?: if (state.onboardingDone) "overview" else "onboarding"
     val head = route.substringBefore("?").substringBefore("/")
-    val showBar = head in setOf("overview", "apps", "perms", "files", "nas", "me")
+    val showBar = head in setOf("overview", "apps", "perms", "files", "me")
     var seenToken by remember { mutableIntStateOf(0) }
     val sender = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         vm.onSystemWriteResult(result.resultCode == android.app.Activity.RESULT_OK)
@@ -88,7 +87,6 @@ fun AppRoot(vm: AppViewModel) {
         Tab("apps", "应用"),
         Tab("perms", "权限"),
         Tab("files", "文件"),
-        Tab("nas", "NAS"),
         Tab("me", "我的"),
     )
     fun scan() {
@@ -112,20 +110,16 @@ fun AppRoot(vm: AppViewModel) {
                                 }
                             },
                             icon = {
-                                if (tab.route == "nas") {
-                                    Icon(painterResource(com.dearbaoba.phonestorageanalyzer.R.drawable.ic_nas), contentDescription = tab.label)
-                                } else {
-                                    Icon(
-                                        when (tab.route) {
-                                            "overview" -> Icons.Outlined.Home
-                                            "apps" -> Icons.Outlined.Search
-                                            "perms" -> Icons.Outlined.Lock
-                                            "files" -> Icons.Outlined.Info
-                                            else -> Icons.Outlined.Person
-                                        },
-                                        contentDescription = tab.label,
-                                    )
-                                }
+                                Icon(
+                                    when (tab.route) {
+                                        "overview" -> Icons.Outlined.Home
+                                        "apps" -> Icons.Outlined.Search
+                                        "perms" -> Icons.Outlined.Lock
+                                        "files" -> Icons.Outlined.Info
+                                        else -> Icons.Outlined.Person
+                                    },
+                                    contentDescription = tab.label,
+                                )
                             },
                             label = { Text(tab.label) },
                         )
@@ -178,7 +172,6 @@ fun AppRoot(vm: AppViewModel) {
                 FilesScreen(state, vm, entry.arguments?.getString("bucket"))
             }
             composable("files") { FilesScreen(state, vm, "advice") }
-            composable("nas") { NasScreen(vm) }
             composable("perms") {
                 PermsScreen(state, vm) { pkg -> nav.navigate("detail/${Uri.encode(pkg)}") }
             }

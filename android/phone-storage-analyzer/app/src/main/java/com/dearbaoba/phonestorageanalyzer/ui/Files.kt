@@ -30,6 +30,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -39,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +51,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dearbaoba.phonestorageanalyzer.AppViewModel
 import com.dearbaoba.phonestorageanalyzer.Access
 import com.dearbaoba.phonestorageanalyzer.Copy
@@ -87,6 +90,15 @@ fun FilesScreen(state: Snapshot, vm: AppViewModel, initialBucket: String?) {
     var confirmCache by remember { mutableStateOf(false) }
     var bySize by remember { mutableStateOf(true) }
     var query by remember { mutableStateOf("") }
+    var nasHost by remember { mutableStateOf("") }
+    var nasUser by remember { mutableStateOf("") }
+    var nasPassword by remember { mutableStateOf("") }
+    var nasDomain by remember { mutableStateOf("") }
+    var nasShare by remember { mutableStateOf("") }
+    val nas by vm.nasUi.collectAsStateWithLifecycle()
+    LaunchedEffect(bucket) {
+        if (bucket == "nas") vm.discoverNas()
+    }
     val present = state.files.map { it.uri }.toSet()
     if (selected.any { it !in present }) {
         selected = selected.filter { it in present }.toSet()
@@ -128,10 +140,29 @@ fun FilesScreen(state: Snapshot, vm: AppViewModel, initialBucket: String?) {
                             onClick = { bucket = id; selected = emptySet() },
                             label = { Text(if (count > 0) "$label $count" else label) },
                         )
+                        if (id == "advice") {
+                            FilterChip(
+                                selected = bucket == "nas",
+                                onClick = { bucket = "nas"; selected = emptySet() },
+                                label = { Text("NAS") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                    labelColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    selectedContainerColor = MaterialTheme.colorScheme.tertiary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onTertiary,
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = bucket == "nas",
+                                    borderColor = MaterialTheme.colorScheme.tertiary,
+                                    selectedBorderColor = MaterialTheme.colorScheme.tertiary,
+                                ),
+                            )
+                        }
                     }
                 }
             }
-            if (bucket != "advice" && bucket != "dir") {
+            if (bucket != "advice" && bucket != "dir" && bucket != "nas") {
                 item {
                     OutlinedTextField(
                         value = query,
@@ -142,10 +173,24 @@ fun FilesScreen(state: Snapshot, vm: AppViewModel, initialBucket: String?) {
                     )
                 }
             }
-            if (!state.scanned && bucket != "saf") {
+            if (!state.scanned && bucket != "saf" && bucket != "nas") {
                 item { Muted("还没有扫描结果。") }
             }
             when (bucket) {
+                "nas" -> nasPage(
+                    state = nas,
+                    vm = vm,
+                    host = nasHost,
+                    onHost = { nasHost = it },
+                    user = nasUser,
+                    onUser = { nasUser = it },
+                    password = nasPassword,
+                    onPassword = { nasPassword = it },
+                    domain = nasDomain,
+                    onDomain = { nasDomain = it },
+                    manualShare = nasShare,
+                    onManualShare = { nasShare = it },
+                )
                 "advice" -> {
                     items(state.suggestions, key = { it.id }) { item ->
                         SuggestionRow(

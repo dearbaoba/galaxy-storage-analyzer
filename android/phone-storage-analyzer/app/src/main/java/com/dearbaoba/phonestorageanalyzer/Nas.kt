@@ -50,11 +50,44 @@ data class NasReport(
     val names: List<NasEntry>,
 )
 
+data class NasDir(val share: String, val path: String, val name: String, val bytes: Long)
+
+data class NasCategory(val id: String, val label: String, val bytes: Long, val count: Int)
+
+data class NasOverview(
+    val bytes: Long,
+    val files: Int,
+    val capped: Boolean,
+    val categories: List<NasCategory>,
+    val dirs: List<NasDir>,
+    val skipped: List<String>,
+)
+
+private val nasLabels = listOf(
+    "images" to "图片",
+    "videos" to "视频",
+    "audio" to "音频",
+    "docs" to "文档",
+    "archive" to "压缩包",
+    "apk" to "安装包",
+    "other" to "其他",
+)
+
 fun okNasName(name: String): Boolean {
     if (name.isBlank() || name.length > 180) return false
     if (name == "." || name == ".." || name.endsWith(".")) return false
     return !name.any { it == '/' || it == '\\' || it == '\u0000' }
 }
+
+data class NasTask(
+    val id: Long,
+    val kind: String,
+    val name: String,
+    val done: Long = 0,
+    val total: Long = 0,
+    val state: String = "wait",
+    val detail: String = "",
+)
 
 data class NasCred(val user: String, val domain: String, val password: String)
 
@@ -76,6 +109,10 @@ data class NasUi(
     val analyzing: Boolean = false,
     val seen: Int = 0,
     val transfer: String? = null,
+    val tasks: List<NasTask> = emptyList(),
+    val overview: NasOverview? = null,
+    val focusShare: String? = null,
+    val focusPath: String = "",
 )
 
 class NasSecrets(context: Context) {
@@ -267,6 +304,111 @@ class NasSession {
             dupes = dupes,
             names = files,
         )
+    }
+
+    fun analyzeAll(shares: List<String>, alive: () -> Boolean, progress: (NasOverview, Int) -> Unit): NasOverview {
+        val cats = linkedMapOf("images" to 0L, "videos" to 0L, "audio" to 0L, "docs" to 0L, "archive" to 0L, "apk" to 0L, "other" to 0L)
+        val counts = linkedMapOf("images" to 0, "videos" to 0, "audio" to 0, "docs" to 0, "archive" to 0, "apk" to 0, "other" to 0)
+        val finished = ArrayList<NasDir>()
+        val skipped = ArrayList<String>()
+        var files = 0
+        var bytes = 0L
+        var capped = false
+        var seen = 0
+        for (share in shares) {
+            if (!alive() || capped) break
+            val folderBytes = HashMap<String, Long>()
+            val folderNames = HashMap<String, String>()
+            folderBytes[""] = 0L
+            folderNames[""] = share
+            try {
+                rememberShare(share)
+            } catch (_: Throwable) {
+                skipped.add(share)
+                continue
+            }
+            val seenDirs = HashSet<String>()
+            val stack = ArrayDeque<String>()
+            stack.add("")
+            var rootFailed = false
+            while (stack.isNotEmpty() && alive() && !capped) {
+                val dir = stack.removeFirst()
+                if (!seenDirs.add(dir)) continue
+                val entries = try {
+                    list(share, dir)
+                } catch (_: Throwable) {
+                    if (dir.isEmpty()) rootFailed = true
+                    continue
+                }
+                for (entry in entries) {
+                    if (!alive()) break
+                    seen++
+                    if (entry.directory) {
+                        folderNames[entry.path] = entry.name
+                        folderBytes.putIfAbsent(entry.path, 0L)
+                        stack.add(entry.path)
+                    } else {
+                        files++
+                        bytes += entry.size
+                        val kind = nasKind(entry.name)
+                        cats[kind] = (cats[kind] ?: 0L) + entry.size
+                        counts[kind] = (counts[kind] ?: 0) + 1
+                        var parent = entry.path.substringBeforeLast('/', "")
+                        while (true) {
+                            folderBytes[parent] = (folderBytes[parent] ?: 0L) + entry.size
+                            if (parent.isEmpty()) break
+                            parent = parent.substringBeforeLast('/', "")
+                        }
+                    }
+                    if (files >= 80_000) capped = true
+                    if (seen % 200 == 0) {
+                        progress(overviewOf(finished + currentDirs(share, folderBytes, folderNames), cats, counts, files, bytes, capped, skipped), seen)
+                    }
+                    if (capped) break
+                }
+            }
+            if (rootFailed) skipped.add(share)
+            finished.addAll(currentDirs(share, folderBytes, folderNames))
+        }
+        val overview = overviewOf(finished, cats, counts, files, bytes, capped, skipped)
+        if (alive()) progress(overview, seen)
+        return overview
+    }
+
+    private fun currentDirs(share: String, bytes: Map<String, Long>, names: Map<String, String>): List<NasDir> {
+        return bytes.map { (path, size) ->
+            NasDir(share, path, names[path] ?: path.substringAfterLast('/', share), size)
+        }
+    }
+
+    private fun overviewOf(
+        dirs: List<NasDir>,
+        cats: Map<String, Long>,
+        counts: Map<String, Int>,
+        files: Int,
+        bytes: Long,
+        capped: Boolean,
+        skipped: List<String>,
+    ): NasOverview {
+        val categories = nasLabels.mapNotNull { (id, label) ->
+            val size = cats[id] ?: 0L
+            val count = counts[id] ?: 0
+            if (size <= 0L && count == 0) null else NasCategory(id, label, size, count)
+        }
+        return NasOverview(bytes, files, capped, categories, dirs, skipped.distinct())
+    }
+
+    private fun nasKind(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "dng", "raw", "cr2", "nef" -> "images"
+            "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "wmv", "flv" -> "videos"
+            "mp3", "flac", "wav", "aac", "m4a", "ogg", "opus" -> "audio"
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf" -> "docs"
+            "zip", "rar", "7z", "tar", "gz", "bz2", "xz" -> "archive"
+            "apk" -> "apk"
+            else -> "other"
+        }
     }
 
     private fun findDupes(share: String, files: List<NasEntry>, alive: () -> Boolean): List<NasDupe> {
