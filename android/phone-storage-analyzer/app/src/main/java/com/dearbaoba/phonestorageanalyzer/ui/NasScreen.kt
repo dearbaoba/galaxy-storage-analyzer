@@ -1,6 +1,8 @@
 package com.dearbaoba.phonestorageanalyzer.ui
 
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,14 +10,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -40,12 +41,13 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dearbaoba.phonestorageanalyzer.AppViewModel
 import com.dearbaoba.phonestorageanalyzer.NasEntry
+import com.dearbaoba.phonestorageanalyzer.NasUi
 import com.dearbaoba.phonestorageanalyzer.formatBytes
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NasScreen(vm: AppViewModel, onBack: () -> Unit) {
+fun NasScreen(vm: AppViewModel) {
     val state by vm.nasUi.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var host by remember { mutableStateOf("") }
@@ -53,6 +55,14 @@ fun NasScreen(vm: AppViewModel, onBack: () -> Unit) {
     var password by remember { mutableStateOf("") }
     var domain by remember { mutableStateOf("") }
     var manualShare by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf("") }
+    var folderName by remember { mutableStateOf<String?>(null) }
+    var renameTarget by remember { mutableStateOf<NasEntry?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<NasEntry?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        vm.uploadNas(uris)
+    }
     LaunchedEffect(Unit) { vm.discoverNas() }
     LaunchedEffect(state.openPath) {
         val path = state.openPath ?: return@LaunchedEffect
@@ -65,14 +75,30 @@ fun NasScreen(vm: AppViewModel, onBack: () -> Unit) {
         }
         vm.consumeNasOpen()
     }
-    Column(Modifier.fillMaxSize()) {
-        TopAppBar(
-            title = { Text("局域网 NAS") },
-            navigationIcon = {
-                IconButton(onClick = onBack) { Icon(Icons.Outlined.ArrowBack, contentDescription = "返回") }
-            },
+    folderName?.let { current ->
+        NameDialog("新建文件夹", current, { folderName = it }, { folderName = null }) {
+            folderName = null
+            vm.mkdirNas(it)
+        }
+    }
+    renameTarget?.let { entry ->
+        NameDialog("改名", renameText, { renameText = it }, { renameTarget = null }) {
+            renameTarget = null
+            vm.renameNas(entry, it)
+        }
+    }
+    deleteTarget?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("删除「${entry.name}」？") },
+            text = { Text(if (entry.directory) "会删掉这个文件夹里面的内容。NAS 上通常没有回收站。" else "这个文件会从 NAS 删掉。") },
+            confirmButton = { TextButton(onClick = { deleteTarget = null; vm.deleteNas(entry) }) { Text("删除") } },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("取消") } },
         )
-        if (state.scanning || state.connecting || state.listing || state.opening) {
+    }
+    Column(Modifier.fillMaxSize()) {
+        TopAppBar(title = { Text("NAS") })
+        if (state.scanning || state.connecting || state.listing || state.opening || state.analyzing || state.transfer != null) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
         }
         LazyColumn(
@@ -83,6 +109,7 @@ fun NasScreen(vm: AppViewModel, onBack: () -> Unit) {
             item {
                 Muted("自动查找本网段的 SMB2/SMB3。这是应用里的连接，不会变成系统磁盘，也不会算进手机容量。")
                 state.note?.let { Muted(it) }
+                state.transfer?.let { Muted(it) }
             }
             if (state.connectedHost == null) {
                 if (state.hosts.isNotEmpty()) {
@@ -132,30 +159,166 @@ fun NasScreen(vm: AppViewModel, onBack: () -> Unit) {
                     }
                 } else {
                     item {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = { vm.upNas() }) { Text("上一级") }
-                            Text(
-                                buildString {
-                                    append(state.share)
-                                    if (state.path.isNotEmpty()) append(" / ").append(state.path.replace('\\', '/'))
-                                },
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(state.page == "browse", { vm.setNasPage("browse") }, { Text("浏览") })
+                            FilterChip(state.page == "analyze", { vm.setNasPage("analyze") }, { Text("占用") })
+                            FilterChip(state.page == "search", { vm.setNasPage("search") }, { Text("搜索") })
                         }
                     }
-                    if (!state.listing && state.entries.isEmpty()) {
-                        item { Muted("这个目录是空的，或者没有列出来。") }
-                    }
-                    items(state.entries, key = { it.path }) { entry ->
-                        NasRow(entry) {
-                            if (entry.directory) vm.openNasDir(entry) else vm.openNasFile(entry)
-                        }
+                    when (state.page) {
+                        "analyze" -> analyzePage(state, vm)
+                        "search" -> searchPage(state, query, { query = it }, vm)
+                        else -> browsePage(state, vm, { picker.launch(arrayOf("*/*")) }, { folderName = "" }, { entry ->
+                            renameTarget = entry
+                            renameText = entry.name
+                        }, { deleteTarget = it })
                     }
                 }
             }
         }
     }
+}
+
+private fun LazyListScope.browsePage(
+    state: NasUi,
+    vm: AppViewModel,
+    onUpload: () -> Unit,
+    onMkdir: () -> Unit,
+    onRename: (NasEntry) -> Unit,
+    onDelete: (NasEntry) -> Unit,
+) {
+    item {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { vm.upNas() }) { Text(if (state.path.isEmpty()) "共享列表" else "上一级") }
+            Text(
+                buildString {
+                    append(state.share)
+                    if (state.path.isNotEmpty()) append(" / ").append(state.path.replace('\\', '/'))
+                },
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Row {
+            TextButton(onClick = onUpload) { Text("上传") }
+            TextButton(onClick = onMkdir) { Text("新建文件夹") }
+            if (state.analyzing || state.transfer != null) TextButton(onClick = { vm.cancelNasWork() }) { Text("取消") }
+        }
+    }
+    if (!state.listing && state.entries.isEmpty()) {
+        item { Muted("这个目录是空的，或者没有列出来。") }
+    }
+    items(state.entries, key = { it.path }) { entry ->
+        Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp)) {
+                Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                Muted(if (entry.directory) "文件夹" else formatBytes(entry.size))
+                Row {
+                    if (entry.directory) {
+                        TextButton(onClick = { vm.openNasDir(entry) }) { Text("打开") }
+                    } else {
+                        TextButton(onClick = { vm.openNasFile(entry) }) { Text("打开") }
+                        TextButton(onClick = { vm.downloadNas(entry) }) { Text("下载") }
+                    }
+                    TextButton(onClick = { onRename(entry) }) { Text("改名") }
+                    TextButton(onClick = { onDelete(entry) }) { Text("删除") }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.analyzePage(state: NasUi, vm: AppViewModel) {
+    item {
+        Button(onClick = { vm.analyzeNas() }, enabled = !state.analyzing, modifier = Modifier.fillMaxWidth()) { Text("统计这个共享") }
+        if (state.analyzing) TextButton(onClick = { vm.cancelNasWork() }) { Text("取消") }
+        val report = state.report
+        if (report == null) {
+            Muted("会列出一级目录占用、最大的文件，以及可能重复的文件。共享很大时不会一次看完。")
+        } else {
+            Text("共 ${report.files} 个文件，${formatBytes(report.bytes)}", fontWeight = FontWeight.SemiBold)
+            if (report.capped) Muted("没看完。下面不是全部。")
+            Muted("内容相同只校验了不超过 32MB、最多 40 个同大小文件。没校验的只表示同名同大小。")
+        }
+    }
+    val report = state.report ?: return
+    if (report.folders.isNotEmpty()) {
+        item { Text("一级目录", fontWeight = FontWeight.SemiBold) }
+        items(report.folders, key = { "dir-${it.name}" }) { folder ->
+            Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(folder.name, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(formatBytes(folder.bytes))
+                }
+            }
+        }
+    }
+    if (report.large.isNotEmpty()) {
+        item { Text("最大的文件", fontWeight = FontWeight.SemiBold) }
+        items(report.large, key = { "big-${it.path}" }) { file ->
+            Surface(onClick = { vm.downloadNas(file) }, shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                    Muted("${formatBytes(file.size)} · ${file.path}")
+                }
+            }
+        }
+    }
+    if (report.dupes.isNotEmpty()) {
+        item { Text("可能重复", fontWeight = FontWeight.SemiBold) }
+        items(report.dupes.size) { index ->
+            val dupe = report.dupes[index]
+            Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(if (dupe.verified) "内容相同 ${formatBytes(dupe.bytes)}" else "同名同大小 ${formatBytes(dupe.bytes)}", fontWeight = FontWeight.Medium)
+                    dupe.paths.forEach { Muted(it) }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.searchPage(state: NasUi, query: String, onQuery: (String) -> Unit, vm: AppViewModel) {
+    item {
+        val ready = state.report != null
+        if (!ready) {
+            Muted("先统计这个共享，再用文件名搜索。不会每次重新把网盘走一遍。")
+            Button(onClick = { vm.analyzeNas() }, enabled = !state.analyzing, modifier = Modifier.fillMaxWidth()) { Text("统计后搜索") }
+        } else {
+            OutlinedTextField(query, onQuery, Modifier.fillMaxWidth(), singleLine = true, label = { Text("文件名") })
+        }
+    }
+    val report = state.report ?: return
+    val needle = query.trim()
+    if (needle.isEmpty()) return
+    val hits = report.names.filter { it.name.contains(needle, ignoreCase = true) }.take(100)
+    item { Muted(if (hits.isEmpty()) "没有同名文件。" else "显示 ${hits.size} 条。点一下下载。") }
+    items(hits, key = { "hit-${it.path}" }) { file ->
+        Surface(onClick = { vm.downloadNas(file) }, shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp)) {
+                Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                Muted("${formatBytes(file.size)} · ${file.path}")
+            }
+        }
+    }
+}
+
+@Composable
+private fun NameDialog(
+    title: String,
+    value: String,
+    onChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = { OutlinedTextField(value, onChange, singleLine = true, modifier = Modifier.fillMaxWidth()) },
+        confirmButton = { TextButton(onClick = { onConfirm(value.trim()) }, enabled = value.isNotBlank()) { Text("确定") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }
 
 @Composable

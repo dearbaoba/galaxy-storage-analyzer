@@ -23,15 +23,38 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.MessageDigest
 import java.util.Properties
 import kotlin.coroutines.resume
 
 data class NasHost(val name: String, val host: String)
 
 data class NasEntry(val name: String, val directory: Boolean, val size: Long, val path: String)
+
+data class NasFolderSize(val name: String, val bytes: Long)
+
+data class NasDupe(val bytes: Long, val paths: List<String>, val verified: Boolean)
+
+data class NasReport(
+    val files: Int,
+    val bytes: Long,
+    val capped: Boolean,
+    val folders: List<NasFolderSize>,
+    val large: List<NasEntry>,
+    val dupes: List<NasDupe>,
+    val names: List<NasEntry>,
+)
+
+fun okNasName(name: String): Boolean {
+    if (name.isBlank() || name.length > 180) return false
+    if (name == "." || name == ".." || name.endsWith(".")) return false
+    return !name.any { it == '/' || it == '\\' || it == '\u0000' }
+}
 
 data class NasCred(val user: String, val domain: String, val password: String)
 
@@ -48,6 +71,11 @@ data class NasUi(
     val opening: Boolean = false,
     val openPath: String? = null,
     val note: String? = null,
+    val page: String = "browse",
+    val report: NasReport? = null,
+    val analyzing: Boolean = false,
+    val seen: Int = 0,
+    val transfer: String? = null,
 )
 
 class NasSecrets(context: Context) {
@@ -142,6 +170,179 @@ class NasSession {
             dest.outputStream().use { output -> input.copyTo(output) }
         }
     }
+
+    fun writeTo(share: String, path: String, output: OutputStream, onBytes: (Long) -> Unit) {
+        val remote = nodes[key(share, path)] ?: error("请从列表里重新打开这个文件")
+        remote.inputStream.use { input -> copyStream(input, output, onBytes) }
+    }
+
+    fun upload(share: String, path: String, name: String, input: InputStream, onBytes: (Long) -> Unit) {
+        if (!okNasName(name)) error("文件名不对")
+        val parent = nodes[key(share, path)] ?: error("请先打开这个目录")
+        val dest = SmbFile(parent, name)
+        dest.outputStream.use { output -> copyStream(input, output, onBytes) }
+        nodes[key(share, childPath(path, name))] = dest
+    }
+
+    fun mkdir(share: String, path: String, name: String) {
+        if (!okNasName(name)) error("文件夹名不对")
+        val parent = nodes[key(share, path)] ?: error("请先打开这个目录")
+        val dest = SmbFile(parent, "$name/")
+        dest.mkdir()
+        nodes[key(share, childPath(path, name))] = dest
+    }
+
+    fun rename(share: String, entry: NasEntry, name: String) {
+        if (!okNasName(name)) error("名字不对")
+        val remote = nodes[key(share, entry.path)] ?: error("请重新打开这一项")
+        val parentPath = entry.path.substringBeforeLast('/', "")
+        val parent = nodes[key(share, parentPath)] ?: error("找不到上一级")
+        val dest = SmbFile(parent, if (entry.directory) "$name/" else name)
+        remote.renameTo(dest)
+        nodes.remove(key(share, entry.path))
+        nodes[key(share, childPath(parentPath, name))] = dest
+    }
+
+    fun delete(share: String, entry: NasEntry) {
+        val remote = nodes[key(share, entry.path)] ?: error("请重新打开这一项")
+        if (entry.directory) deleteTree(remote) else remote.delete()
+        val prefix = key(share, entry.path)
+        nodes.keys.filter { it == prefix || it.startsWith("$prefix/") }.forEach { nodes.remove(it) }
+    }
+
+    fun analyze(share: String, alive: () -> Boolean, progress: (Int, Long) -> Unit): NasReport {
+        rememberShare(share)
+        val files = ArrayList<NasEntry>()
+        val folderBytes = HashMap<String, Long>()
+        val seenDirs = HashSet<String>()
+        val stack = ArrayDeque<String>()
+        stack.add("")
+        var seen = 0
+        var bytes = 0L
+        var capped = false
+        while (stack.isNotEmpty() && alive() && !capped) {
+            val dir = stack.removeFirst()
+            if (!seenDirs.add(dir)) continue
+            val entries = try {
+                list(share, dir)
+            } catch (_: Throwable) {
+                continue
+            }
+            for (entry in entries) {
+                if (!alive()) break
+                seen++
+                if (entry.directory) {
+                    stack.add(entry.path)
+                } else {
+                    files.add(entry)
+                    bytes += entry.size
+                    var parent = entry.path.substringBeforeLast('/', "")
+                    while (true) {
+                        folderBytes[parent] = (folderBytes[parent] ?: 0L) + entry.size
+                        if (parent.isEmpty()) break
+                        parent = parent.substringBeforeLast('/', "")
+                    }
+                }
+                if (seen % 25 == 0) progress(seen, bytes)
+                if (files.size >= 80_000) {
+                    capped = true
+                    break
+                }
+            }
+        }
+        if (!alive()) capped = true
+        progress(seen, bytes)
+        val folders = folderBytes
+            .filter { (path, _) -> path.isNotEmpty() && '/' !in path }
+            .map { (path, size) -> NasFolderSize(path, size) }
+            .sortedByDescending { it.bytes }
+            .take(30)
+        val dupes = if (alive()) findDupes(share, files, alive) else emptyList()
+        return NasReport(
+            files = files.size,
+            bytes = bytes,
+            capped = capped,
+            folders = folders,
+            large = files.sortedByDescending { it.size }.take(30),
+            dupes = dupes,
+            names = files,
+        )
+    }
+
+    private fun findDupes(share: String, files: List<NasEntry>, alive: () -> Boolean): List<NasDupe> {
+        val out = ArrayList<NasDupe>()
+        var hashed = 0
+        files.filter { it.size in 1..(32L * 1024 * 1024) }
+            .groupBy { it.size }
+            .filter { it.value.size in 2..6 }
+            .toList()
+            .sortedByDescending { it.first }
+            .forEach { (_, group) ->
+                if (!alive() || hashed >= 40 || out.size >= 20) return@forEach
+                val digests = group.mapNotNull { entry ->
+                    if (!alive() || hashed >= 40) return@mapNotNull null
+                    hashed++
+                    val hash = sha(share, entry.path) ?: return@mapNotNull null
+                    hash to entry.path
+                }
+                digests.groupBy({ it.first }, { it.second }).filter { it.value.size > 1 }.forEach { (_, paths) ->
+                    out.add(NasDupe(group.first().size, paths, true))
+                }
+            }
+        if (out.size < 20) {
+            files.filter { it.size > 0 }
+                .groupBy { it.size to it.name.lowercase() }
+                .filter { it.value.size > 1 }
+                .values
+                .take(20 - out.size)
+                .forEach { group ->
+                    out.add(NasDupe(group.first().size, group.map { it.path }, false))
+                }
+        }
+        return out
+    }
+
+    private fun sha(share: String, path: String): String? {
+        val remote = nodes[key(share, path)] ?: return null
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            remote.inputStream.use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun deleteTree(file: SmbFile) {
+        val kids = try { file.listFiles() } catch (_: Throwable) { null }
+        kids?.forEach { kid ->
+            val directory = try { kid.isDirectory } catch (_: Throwable) { kid.name.endsWith("/") }
+            if (directory) deleteTree(kid) else kid.delete()
+        }
+        file.delete()
+    }
+
+    private fun copyStream(input: InputStream, output: OutputStream, onBytes: (Long) -> Unit) {
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            output.write(buf, 0, n)
+            total += n
+            if (total % (256 * 1024) < 64 * 1024) onBytes(total)
+        }
+        onBytes(total)
+    }
+
+    private fun childPath(path: String, name: String) = if (path.isEmpty()) name else "$path/$name"
 
     private fun rememberShare(share: String): SmbFile {
         val base = root ?: error("没有连上")

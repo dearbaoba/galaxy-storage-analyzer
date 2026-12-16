@@ -3,6 +3,7 @@ package com.dearbaoba.phonestorageanalyzer
 import android.app.Application
 import android.app.PendingIntent
 import android.app.RecoverableSecurityException
+import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
 import android.os.Environment
@@ -14,6 +15,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
@@ -203,7 +205,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     share = null,
                     path = "",
                     entries = emptyList(),
-                    note = if (shares.isEmpty()) "已连接，但没有列出磁盘共享。可以手动填共享名。" else "已连接。这是应用内的 SMB 会话，不是系统磁盘。",
+                    report = null,
+                    analyzing = false,
+                    transfer = null,
+                    page = "browse",
+                    note = if (shares.isEmpty()) "已连接，但没有列出磁盘共享。可以手动填共享名。" else "已连接。选一个共享后可以浏览、统计和搜索。",
                 )
             }
         }
@@ -247,6 +253,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     path = "",
                     entries = emptyList(),
                     listing = false,
+                    report = null,
+                    analyzing = false,
+                    transfer = null,
+                    page = "browse",
                     note = "已断开。",
                 )
             }
@@ -282,6 +292,175 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _nas.value = _nas.value.copy(openPath = null)
     }
 
+    fun setNasPage(page: String) {
+        if (page == "browse" || page == "analyze" || page == "search") {
+            _nas.value = _nas.value.copy(page = page)
+        }
+    }
+
+    fun cancelNasWork() {
+        nasJob?.cancel()
+        _nas.value = _nas.value.copy(analyzing = false, transfer = null, opening = false, note = "已取消。")
+    }
+
+    fun analyzeNas() {
+        val share = _nas.value.share ?: return
+        nasJob?.cancel()
+        _nas.value = _nas.value.copy(analyzing = true, seen = 0, page = "analyze", note = "正在统计这个共享。文件很多时会比较久。")
+        nasJob = viewModelScope.launch(nasDispatcher) {
+            try {
+                val report = nasSession.analyze(share, { isActive }) { seen, bytes ->
+                    _nas.value = _nas.value.copy(seen = seen, note = "已看 $seen 项，${formatBytes(bytes)}")
+                }
+                _nas.value = _nas.value.copy(
+                    analyzing = false,
+                    report = report,
+                    note = if (report.capped) "统计没有看完，结果不完整。" else "统计完成。搜索可以用这批文件名。",
+                )
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                _nas.value = _nas.value.copy(analyzing = false, note = "已取消。")
+            } catch (t: Throwable) {
+                _nas.value = _nas.value.copy(analyzing = false, note = nasError(t))
+            }
+        }
+    }
+
+    fun downloadNas(entry: NasEntry) {
+        val share = _nas.value.share ?: return
+        if (entry.directory) {
+            _nas.value = _nas.value.copy(note = "文件夹不整包下载。进去后可以逐个文件下载。")
+            return
+        }
+        if (entry.size > 8L * 1024 * 1024 * 1024) {
+            _nas.value = _nas.value.copy(note = "超过 8GB，没有下载。")
+            return
+        }
+        nasJob?.cancel()
+        _nas.value = _nas.value.copy(transfer = "正在下载 ${entry.name}")
+        nasJob = viewModelScope.launch(nasDispatcher) {
+            val app = getApplication<Application>()
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, entry.name)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NAS")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri == null) {
+                _nas.value = _nas.value.copy(transfer = null, note = "没能写入系统的下载目录。")
+                return@launch
+            }
+            try {
+                app.contentResolver.openOutputStream(uri)?.use { output ->
+                    nasSession.writeTo(share, entry.path, output) { sent ->
+                        _nas.value = _nas.value.copy(transfer = "正在下载 ${entry.name} ${formatBytes(sent)}")
+                    }
+                } ?: error("没有输出")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                app.contentResolver.update(uri, values, null, null)
+                _nas.value = _nas.value.copy(transfer = null, note = "已下载到「下载/NAS」。")
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                app.contentResolver.delete(uri, null, null)
+                _nas.value = _nas.value.copy(transfer = null, note = "已取消。")
+            } catch (t: Throwable) {
+                app.contentResolver.delete(uri, null, null)
+                _nas.value = _nas.value.copy(transfer = null, note = nasError(t))
+            }
+        }
+    }
+
+    fun uploadNas(uris: List<Uri>) {
+        val state = _nas.value
+        val share = state.share ?: return
+        if (uris.isEmpty()) return
+        nasJob?.cancel()
+        nasJob = viewModelScope.launch(nasDispatcher) {
+            val app = getApplication<Application>()
+            var done = 0
+            for (uri in uris) {
+                if (!isActive) break
+                val name = queryName(uri)
+                if (!okNasName(name)) {
+                    _nas.value = _nas.value.copy(note = "跳过了不能用的文件名。")
+                    continue
+                }
+                try {
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        nasSession.upload(share, state.path, name, input) { sent ->
+                            _nas.value = _nas.value.copy(transfer = "正在上传 $name ${formatBytes(sent)}")
+                        }
+                    } ?: error("读不到这个文件")
+                    done++
+                } catch (t: Throwable) {
+                    _nas.value = _nas.value.copy(transfer = null, note = "「$name」没传上。${nasError(t)}")
+                }
+            }
+            val entries = try { nasSession.list(share, state.path) } catch (_: Throwable) { state.entries }
+            _nas.value = _nas.value.copy(transfer = null, entries = entries, note = "已上传 $done 个到当前目录。")
+        }
+    }
+
+    fun mkdirNas(name: String) {
+        val state = _nas.value
+        val share = state.share ?: return
+        if (!okNasName(name)) {
+            _nas.value = state.copy(note = "文件夹名不能有斜杠。")
+            return
+        }
+        viewModelScope.launch(nasDispatcher) {
+            try {
+                nasSession.mkdir(share, state.path, name.trim())
+                val entries = nasSession.list(share, state.path)
+                _nas.value = _nas.value.copy(entries = entries, note = "已新建「${name.trim()}」。")
+            } catch (t: Throwable) {
+                _nas.value = _nas.value.copy(note = nasError(t))
+            }
+        }
+    }
+
+    fun renameNas(entry: NasEntry, name: String) {
+        val share = _nas.value.share ?: return
+        if (!okNasName(name)) {
+            _nas.value = _nas.value.copy(note = "名字不能有斜杠。")
+            return
+        }
+        viewModelScope.launch(nasDispatcher) {
+            try {
+                nasSession.rename(share, entry, name.trim())
+                val parent = entry.path.substringBeforeLast('/', "")
+                val entries = nasSession.list(share, parent)
+                _nas.value = _nas.value.copy(path = parent, entries = entries, note = "已改名为「${name.trim()}」。")
+            } catch (t: Throwable) {
+                _nas.value = _nas.value.copy(note = nasError(t))
+            }
+        }
+    }
+
+    fun deleteNas(entry: NasEntry) {
+        val share = _nas.value.share ?: return
+        viewModelScope.launch(nasDispatcher) {
+            try {
+                nasSession.delete(share, entry)
+                val parent = entry.path.substringBeforeLast('/', "")
+                val entries = nasSession.list(share, parent)
+                _nas.value = _nas.value.copy(path = parent, entries = entries, note = "已删除「${entry.name}」。")
+            } catch (t: Throwable) {
+                _nas.value = _nas.value.copy(note = nasError(t))
+            }
+        }
+    }
+
+    private fun queryName(uri: Uri): String {
+        val app = getApplication<Application>()
+        app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val raw = cursor.getString(0).orEmpty()
+                return raw.substringAfterLast('/').substringAfterLast('\\').trim()
+            }
+        }
+        return "未命名"
+    }
+
     private fun browse(share: String, path: String) {
         if (share.isEmpty() || share.length > 200 || path.length > 4000 || path.split('/', '\\').any { it == ".." }) {
             _nas.value = _nas.value.copy(note = "路径不对。")
@@ -300,7 +479,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             withContext(Dispatchers.Main) {
-                _nas.value = _nas.value.copy(listing = false, share = share, path = path, entries = entries, note = null)
+                val report = if (previous.share == share) _nas.value.report else null
+                _nas.value = _nas.value.copy(listing = false, share = share, path = path, entries = entries, report = report, note = null)
             }
         }
     }

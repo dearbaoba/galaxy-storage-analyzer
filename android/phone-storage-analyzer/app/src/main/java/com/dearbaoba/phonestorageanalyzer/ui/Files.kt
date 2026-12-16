@@ -77,7 +77,7 @@ private val buckets = listOf(
 
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-fun FilesScreen(state: Snapshot, vm: AppViewModel, initialBucket: String?, onNas: () -> Unit) {
+fun FilesScreen(state: Snapshot, vm: AppViewModel, initialBucket: String?) {
     val context = LocalContext.current
     var bucket by remember(initialBucket) { mutableStateOf(initialBucket ?: "advice") }
     var selected by remember { mutableStateOf(setOf<String>()) }
@@ -129,7 +129,6 @@ fun FilesScreen(state: Snapshot, vm: AppViewModel, initialBucket: String?, onNas
                             label = { Text(if (count > 0) "$label $count" else label) },
                         )
                     }
-                    FilterChip(selected = false, onClick = onNas, label = { Text("NAS") })
                 }
             }
             if (bucket != "advice" && bucket != "dir") {
